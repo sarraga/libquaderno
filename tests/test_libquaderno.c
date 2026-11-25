@@ -1,0 +1,987 @@
+/*
+ * test_libquaderno.c — Comprehensive offline C11 test suite for libquaderno.
+ *
+ * Uses an in-memory mock quaderno_transport_t speaking real HTTP/1.1 bytes so
+ * every protocol layer (HTTP framing, cookies, re-auth, TLS cert pinning,
+ * 4-step DH+PIN pairing, credential storage, and API v2.1 endpoints) is tested
+ * deterministically without network or hardware.
+ */
+
+#include "internal.h"
+#include "quaderno.h"
+
+#include <openssl/bn.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/rsa.h>
+#include <openssl/x509.h>
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* ==========================================================================
+ * Generic in-memory HTTP/1.1 mock transport
+ * ========================================================================== */
+
+typedef struct mock_req {
+    char   method[16];
+    char   path[1024];
+    char   headers[4096];
+    char  *body;
+    size_t body_len;
+} mock_req_t;
+
+typedef void (*mock_handler_fn)(const mock_req_t *req, void *ud,
+                                int *status, char *extra_hdrs, size_t extra_cap,
+                                qbuf_t *resp_body);
+
+typedef struct mock_transport {
+    quaderno_transport_t vtable;
+    qbuf_t               rx;
+    qbuf_t               tx;
+    size_t               tx_off;
+    mock_handler_fn      handler;
+    void                *ud;
+    const uint8_t       *server_cert_der;
+    size_t               server_cert_len;
+    int                  connect_calls;
+    int                  last_port;
+    int                  last_use_tls;
+} mock_transport_t;
+
+static int mock_connect(void *ctx, const char *host, uint16_t port, int use_tls,
+                        const uint8_t *pinned_der, size_t pinned_len, int timeout_ms) {
+    (void)host; (void)timeout_ms;
+    mock_transport_t *m = (mock_transport_t *)ctx;
+    m->connect_calls++;
+    m->last_port = port;
+    m->last_use_tls = use_tls;
+    if (use_tls && pinned_der && pinned_len > 0 && m->server_cert_der) {
+        if (pinned_len != m->server_cert_len
+            || memcmp(pinned_der, m->server_cert_der, pinned_len) != 0)
+            return -2;
+    }
+    return 0;
+}
+
+static size_t parse_content_length(const char *hdrs) {
+    const char *p = hdrs;
+    while (p && *p) {
+        if (strncmp(p, "Content-Length:", 15) == 0 || strncmp(p, "content-length:", 15) == 0) {
+            return (size_t)strtoull(p + 15, NULL, 10);
+        }
+        p = strstr(p, "\r\n");
+        if (p) p += 2;
+    }
+    return 0;
+}
+
+static const char *find_header(const char *hdrs, const char *name, char *out, size_t cap) {
+    size_t nlen = strlen(name);
+    const char *p = hdrs;
+    while (p && *p) {
+        if (strncmp(p, name, nlen) == 0 && p[nlen] == ':') {
+            p += nlen + 1;
+            while (*p == ' ' || *p == '\t') p++;
+            const char *eol = strstr(p, "\r\n");
+            size_t len = eol ? (size_t)(eol - p) : strlen(p);
+            if (len >= cap) len = cap - 1;
+            memcpy(out, p, len);
+            out[len] = '\0';
+            return out;
+        }
+        p = strstr(p, "\r\n");
+        if (p) p += 2;
+    }
+    return NULL;
+}
+
+static void mock_try_dispatch(mock_transport_t *m) {
+    if (!m->rx.data || m->rx.len == 0) return;
+    char *sep = strstr(m->rx.data, "\r\n\r\n");
+    if (!sep) return;
+    size_t hdr_len = (size_t)(sep - m->rx.data);
+    char hdr_copy[4096];
+    size_t copy_len = hdr_len < sizeof(hdr_copy) - 1 ? hdr_len : sizeof(hdr_copy) - 1;
+    memcpy(hdr_copy, m->rx.data, copy_len);
+    hdr_copy[copy_len] = '\0';
+
+    size_t cl = parse_content_length(hdr_copy);
+    size_t total = hdr_len + 4 + cl;
+    if (m->rx.len < total) return;
+
+    mock_req_t req;
+    memset(&req, 0, sizeof(req));
+    sscanf(hdr_copy, "%15s %1023s", req.method, req.path);
+    q_strlcpy(req.headers, hdr_copy, sizeof(req.headers));
+    req.body = malloc(cl + 1);
+    assert(req.body != NULL);
+    if (cl > 0) memcpy(req.body, m->rx.data + hdr_len + 4, cl);
+    req.body[cl] = '\0';
+    req.body_len = cl;
+
+    /* Shift rx buffer */
+    size_t rem = m->rx.len - total;
+    if (rem > 0) memmove(m->rx.data, m->rx.data + total, rem);
+    m->rx.len = rem;
+    m->rx.data[rem] = '\0';
+
+    int status = 200;
+    char extra[512] = { 0 };
+    qbuf_t rbody;
+    qbuf_init(&rbody);
+    m->handler(&req, m->ud, &status, extra, sizeof(extra), &rbody);
+    free(req.body);
+
+    m->tx.len = 0;
+    m->tx_off = 0;
+    qbuf_append_fmt(&m->tx, "HTTP/1.1 %d Mock\r\n%sContent-Length: %zu\r\n\r\n",
+                    status, extra, rbody.len);
+    if (rbody.len > 0) qbuf_append(&m->tx, rbody.data, rbody.len);
+    qbuf_free(&rbody);
+}
+
+static quaderno_ssize_t mock_send(void *ctx, const void *buf, size_t len) {
+    mock_transport_t *m = (mock_transport_t *)ctx;
+    qbuf_append(&m->rx, buf, len);
+    mock_try_dispatch(m);
+    return (quaderno_ssize_t)len;
+}
+
+static quaderno_ssize_t mock_recv(void *ctx, void *buf, size_t len) {
+    mock_transport_t *m = (mock_transport_t *)ctx;
+    if (m->tx_off >= m->tx.len) return 0;
+    size_t avail = m->tx.len - m->tx_off;
+    size_t n = avail < len ? avail : len;
+    memcpy(buf, m->tx.data + m->tx_off, n);
+    m->tx_off += n;
+    return (quaderno_ssize_t)n;
+}
+
+static void mock_close(void *ctx) {
+    mock_transport_t *m = (mock_transport_t *)ctx;
+    m->rx.len = 0;
+    m->tx.len = 0;
+    m->tx_off = 0;
+}
+
+static void mock_destroy(void *ctx) {
+    mock_transport_t *m = (mock_transport_t *)ctx;
+    qbuf_free(&m->rx);
+    qbuf_free(&m->tx);
+    free(m);
+}
+
+static mock_transport_t *mock_transport_new(mock_handler_fn fn, void *ud,
+                                            const uint8_t *cert_der, size_t cert_len) {
+    mock_transport_t *m = calloc(1, sizeof(*m));
+    assert(m != NULL);
+    qbuf_init(&m->rx);
+    qbuf_init(&m->tx);
+    m->handler = fn;
+    m->ud = ud;
+    m->server_cert_der = cert_der;
+    m->server_cert_len = cert_len;
+    m->vtable.ctx = m;
+    m->vtable.connect = mock_connect;
+    m->vtable.send = mock_send;
+    m->vtable.recv = mock_recv;
+    m->vtable.close = mock_close;
+    m->vtable.destroy = mock_destroy;
+    return m;
+}
+
+/* Generate a real self-signed X.509 DER cert for pairing & TLS pin tests */
+static void make_self_signed_cert_der(uint8_t **der_out, size_t *len_out) {
+    EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+    assert(pctx && EVP_PKEY_keygen_init(pctx) == 1);
+    assert(EVP_PKEY_CTX_set_rsa_keygen_bits(pctx, 2048) == 1);
+    EVP_PKEY *pkey = NULL;
+    assert(EVP_PKEY_keygen(pctx, &pkey) == 1);
+    EVP_PKEY_CTX_free(pctx);
+
+    X509 *x = X509_new();
+    assert(x != NULL);
+    ASN1_INTEGER_set(X509_get_serialNumber(x), 1);
+    X509_gmtime_adj(X509_get_notBefore(x), 0);
+    X509_gmtime_adj(X509_get_notAfter(x), 31536000L);
+    X509_set_pubkey(x, pkey);
+    X509_NAME *name = X509_get_subject_name(x);
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)"digitalpaper.local", -1, -1, 0);
+    X509_set_issuer_name(x, name);
+    assert(X509_sign(x, pkey, EVP_sha256()) > 0);
+
+    int len = i2d_X509(x, NULL);
+    assert(len > 0);
+    uint8_t *buf = malloc((size_t)len);
+    uint8_t *p = buf;
+    assert(i2d_X509(x, &p) == len);
+    *der_out = buf;
+    *len_out = (size_t)len;
+    X509_free(x);
+    EVP_PKEY_free(pkey);
+}
+
+/* ==========================================================================
+ * Test 1: IPv6 serial derivation & JSON/URL utilities
+ * ========================================================================== */
+
+static void test_ipv6_and_utils(void) {
+    char ip[64];
+    assert(quaderno_ipv6_from_serial("850000302014492", ip, sizeof(ip)) == 0);
+    assert(strcmp(ip, "fe80::00e3:87ff:fe38:c266") == 0);
+    assert(quaderno_ipv6_from_serial("not-a-number", ip, sizeof(ip)) != 0);
+    assert(quaderno_ipv6_from_serial("", ip, sizeof(ip)) != 0);
+
+    const char *sample = "{\"a\":\"hi\\n\\\"world\\\"\",\"n\":42,\"big\":9007199254740993,\"b\":true,\"arr\":[1,2]}";
+    qjson_doc_t *doc = qjson_parse(sample, strlen(sample));
+    const qjson_val_t *j = qjson_root(doc);
+    assert(doc && qjson_is_obj(j));
+    assert(strcmp(qjson_str(j, "a"), "hi\n\"world\"") == 0);
+    int64_t n = 0;
+    assert(qjson_int64(j, "n", &n) == 0 && n == 42);
+    assert(qjson_int64(j, "big", &n) == 0 && n == 9007199254740993LL);
+    const qjson_val_t *arr = qjson_get(j, "arr");
+    assert(arr && qjson_is_arr(arr) && qjson_arr_len(arr) == 2);
+    qjson_free(doc);
+
+    qbuf_t enc;
+    qbuf_init(&enc);
+    qbuf_append_url_enc(&enc, "Document/My Notes (1).pdf");
+    assert(strcmp(enc.data, "Document%2FMy%20Notes%20%281%29.pdf") == 0);
+    qbuf_free(&enc);
+
+    printf("  [PASS] ipv6 derivation & json/url helpers\n");
+}
+
+/* ==========================================================================
+ * Test 2: Full 4-step DH + PIN pairing handshake & wrong-PIN rejection
+ * ========================================================================== */
+
+/* RFC 3526 Group 14 prime (same as device) for the mock pairing server */
+static const char *PAIR_DH_P_HEX =
+    "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1"
+    "29024E088A67CC74020BBEA63B139B22514A08798E3404DD"
+    "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245"
+    "E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED"
+    "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3D"
+    "C2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F"
+    "83655D23DCA3AD961C62F356208552BB9ED529077096966D"
+    "670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B"
+    "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9"
+    "DE2BCBF6955817183995497CEA956AE515D2261898FA0510"
+    "15728E5A8AACAA68FFFFFFFFFFFFFFFF";
+
+typedef struct mock_pair_server {
+    const char    *pin;
+    int            reject_pin;
+    const uint8_t *cert_der;
+    size_t         cert_len;
+    uint8_t        n1[16];
+    uint8_t        mac[6];
+    uint8_t        xb[32];
+    uint8_t        yb[257];
+    uint8_t        n2[16];
+    uint8_t        ya[257];
+    uint8_t        auth_key[32];
+    uint8_t        kw_key[16];
+    uint8_t        es[16];
+    uint8_t        e_hash[32];
+    uint8_t        m3hmac[32];
+    uint8_t        m5hmac[32];
+    uint8_t       *wrapped_es_cert;
+    size_t         wrapped_es_cert_len;
+    char           registered_client_id[64];
+    int            registered_ok;
+} mock_pair_server_t;
+
+static void pair_server_init(mock_pair_server_t *s, const char *pin, int reject_pin,
+                             const uint8_t *cert_der, size_t cert_len) {
+    memset(s, 0, sizeof(*s));
+    s->pin = pin;
+    s->reject_pin = reject_pin;
+    s->cert_der = cert_der;
+    s->cert_len = cert_len;
+    assert(q_crypto_rand_bytes(s->n1, sizeof(s->n1)) == 0);
+    assert(q_crypto_rand_bytes(s->mac, sizeof(s->mac)) == 0);
+    assert(q_crypto_rand_bytes(s->xb, sizeof(s->xb)) == 0);
+    assert(q_crypto_rand_bytes(s->es, sizeof(s->es)) == 0);
+
+    BIGNUM *p = NULL, *g = BN_new(), *x = BN_bin2bn(s->xb, sizeof(s->xb), NULL), *yb = BN_new();
+    BN_CTX *bctx = BN_CTX_new();
+    assert(BN_hex2bn(&p, PAIR_DH_P_HEX) > 0);
+    BN_set_word(g, 2);
+    assert(BN_mod_exp(yb, g, x, p, bctx) == 1);
+    s->yb[0] = 0;
+    assert(BN_bn2binpad(yb, s->yb + 1, 256) == 256);
+    BN_free(p); BN_free(g); BN_free(x); BN_free(yb); BN_CTX_free(bctx);
+}
+
+static void pair_server_handler(const mock_req_t *req, void *ud, int *status,
+                                char *extra_hdrs, size_t extra_cap, qbuf_t *resp) {
+    (void)extra_hdrs; (void)extra_cap;
+    mock_pair_server_t *s = (mock_pair_server_t *)ud;
+
+    if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/register/cleanup") == 0) {
+        *status = 204;
+        return;
+    }
+    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/register/pin") == 0) {
+        char *a = q_base64_encode(s->n1, sizeof(s->n1));
+        char *b = q_base64_encode(s->mac, sizeof(s->mac));
+        char *c = q_base64_encode(s->yb, sizeof(s->yb));
+        qbuf_append_fmt(resp, "{\"a\":\"%s\",\"b\":\"%s\",\"c\":\"%s\"}", a, b, c);
+        free(a); free(b); free(c);
+        return;
+    }
+    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/register/hash") == 0) {
+        qjson_doc_t *doc = qjson_parse(req->body, req->body_len);
+        const qjson_val_t *j = qjson_root(doc);
+        assert(doc != NULL);
+        uint8_t *n2 = NULL, *ya = NULL, *m2h = NULL;
+        size_t n2l = 0, yal = 0, m2hl = 0;
+        assert(q_base64_decode(qjson_str(j, "b"), &n2, &n2l) == 0 && n2l == 16);
+        assert(q_base64_decode(qjson_str(j, "d"), &ya, &yal) == 0 && yal == 257);
+        assert(q_base64_decode(qjson_str(j, "e"), &m2h, &m2hl) == 0 && m2hl == 32);
+        memcpy(s->n2, n2, 16);
+        memcpy(s->ya, ya, 257);
+
+        /* Compute shared secret zz = ya^xb mod p */
+        BIGNUM *p = NULL, *x = BN_bin2bn(s->xb, sizeof(s->xb), NULL);
+        BIGNUM *ya_bn = BN_bin2bn(ya, (int)yal, NULL), *zz_bn = BN_new();
+        BN_CTX *bctx = BN_CTX_new();
+        assert(BN_hex2bn(&p, PAIR_DH_P_HEX) > 0);
+        assert(BN_mod_exp(zz_bn, ya_bn, x, p, bctx) == 1);
+        uint8_t zz[256];
+        assert(BN_bn2binpad(zz_bn, zz, 256) == 256);
+        BN_free(p); BN_free(x); BN_free(ya_bn); BN_free(zz_bn); BN_CTX_free(bctx);
+
+        uint8_t salt[16 + 6 + 16];
+        memcpy(salt, s->n1, 16); memcpy(salt + 16, s->mac, 6); memcpy(salt + 22, s->n2, 16);
+        uint8_t dk[48];
+        assert(q_crypto_pbkdf2_sha256(zz, 256, salt, sizeof(salt), 10000, dk, 48) == 0);
+        memcpy(s->auth_key, dk, 32);
+        memcpy(s->kw_key, dk + 32, 16);
+
+        /* e_hash = HMAC(auth_key, es || HMAC(auth_key, pin) || yb || ya) */
+        uint8_t psk[32];
+        q_crypto_hmac_sha256(s->auth_key, 32, (const uint8_t *)s->pin, strlen(s->pin), psk);
+        qbuf_t tmp; qbuf_init(&tmp);
+        qbuf_append(&tmp, s->es, 16); qbuf_append(&tmp, psk, 32);
+        qbuf_append(&tmp, s->yb, 257); qbuf_append(&tmp, s->ya, 257);
+        q_crypto_hmac_sha256(s->auth_key, 32, (const uint8_t *)tmp.data, tmp.len, s->e_hash);
+
+        /* m3hmac */
+        tmp.len = 0;
+        qbuf_append(&tmp, s->n1, 16); qbuf_append(&tmp, s->n2, 16); qbuf_append(&tmp, s->mac, 6);
+        qbuf_append(&tmp, s->ya, 257); qbuf_append(&tmp, m2h, 32);
+        qbuf_append(&tmp, s->n2, 16); qbuf_append(&tmp, s->e_hash, 32);
+        q_crypto_hmac_sha256(s->auth_key, 32, (const uint8_t *)tmp.data, tmp.len, s->m3hmac);
+        qbuf_free(&tmp);
+
+        char *a = q_base64_encode(s->n2, 16);
+        char *b = q_base64_encode(s->e_hash, 32);
+        char *e = q_base64_encode(s->m3hmac, 32);
+        qbuf_append_fmt(resp, "{\"a\":\"%s\",\"b\":\"%s\",\"e\":\"%s\"}", a, b, e);
+        free(a); free(b); free(e);
+        free(n2); free(ya); free(m2h);
+        qjson_free(doc);
+        return;
+    }
+    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/register/ca") == 0) {
+        if (s->reject_pin) {
+            *status = 403;
+            qbuf_append_str(resp, "{\"error_code\":\"40301\",\"message\":\"wrong pin\"}");
+            return;
+        }
+        qjson_doc_t *doc = qjson_parse(req->body, req->body_len);
+        const qjson_val_t *j = qjson_root(doc);
+        uint8_t *rh = NULL, *wrs = NULL, *m4h = NULL;
+        size_t rhl = 0, wrsl = 0, m4hl = 0;
+        assert(q_base64_decode(qjson_str(j, "b"), &rh, &rhl) == 0);
+        assert(q_base64_decode(qjson_str(j, "d"), &wrs, &wrsl) == 0);
+        assert(q_base64_decode(qjson_str(j, "e"), &m4h, &m4hl) == 0);
+
+        /* Verify client's PIN proof */
+        uint8_t *rs = NULL; size_t rsl = 0;
+        assert(q_crypto_unwrap(wrs, wrsl, s->auth_key, s->kw_key, &rs, &rsl) == 0 && rsl == 16);
+        uint8_t psk[32], want_rh[32];
+        q_crypto_hmac_sha256(s->auth_key, 32, (const uint8_t *)s->pin, strlen(s->pin), psk);
+        qbuf_t tmp; qbuf_init(&tmp);
+        qbuf_append(&tmp, rs, 16); qbuf_append(&tmp, psk, 32);
+        qbuf_append(&tmp, s->yb, 257); qbuf_append(&tmp, s->ya, 257);
+        q_crypto_hmac_sha256(s->auth_key, 32, (const uint8_t *)tmp.data, tmp.len, want_rh);
+        assert(rhl == 32 && memcmp(rh, want_rh, 32) == 0);
+
+        /* Wrap es || cert_der */
+        tmp.len = 0;
+        qbuf_append(&tmp, s->es, 16);
+        qbuf_append(&tmp, s->cert_der, s->cert_len);
+        assert(q_crypto_wrap((const uint8_t *)tmp.data, tmp.len, s->auth_key, s->kw_key,
+                             &s->wrapped_es_cert, &s->wrapped_es_cert_len) == 0);
+
+        tmp.len = 0;
+        qbuf_append(&tmp, s->n1, 16); qbuf_append(&tmp, rh, rhl);
+        qbuf_append(&tmp, wrs, wrsl); qbuf_append(&tmp, m4h, m4hl);
+        qbuf_append(&tmp, s->n2, 16); qbuf_append(&tmp, s->wrapped_es_cert, s->wrapped_es_cert_len);
+        q_crypto_hmac_sha256(s->auth_key, 32, (const uint8_t *)tmp.data, tmp.len, s->m5hmac);
+        qbuf_free(&tmp);
+
+        char *a = q_base64_encode(s->n2, 16);
+        char *d = q_base64_encode(s->wrapped_es_cert, s->wrapped_es_cert_len);
+        char *e = q_base64_encode(s->m5hmac, 32);
+        qbuf_append_fmt(resp, "{\"a\":\"%s\",\"d\":\"%s\",\"e\":\"%s\"}", a, d, e);
+        free(a); free(d); free(e);
+        free(rs); free(rh); free(wrs); free(m4h);
+        qjson_free(doc);
+        return;
+    }
+    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/register") == 0) {
+        qjson_doc_t *doc = qjson_parse(req->body, req->body_len);
+        const qjson_val_t *j = qjson_root(doc);
+        uint8_t *wd = NULL, *plain = NULL;
+        size_t wdl = 0, plain_len = 0;
+        assert(q_base64_decode(qjson_str(j, "d"), &wd, &wdl) == 0);
+        assert(q_crypto_unwrap(wd, wdl, s->auth_key, s->kw_key, &plain, &plain_len) == 0);
+        assert(plain_len > 36);
+        memcpy(s->registered_client_id, plain, 36);
+        s->registered_client_id[36] = '\0';
+        plain[plain_len] = '\0';
+        assert(strstr((const char *)plain + 36, "BEGIN RSA PUBLIC KEY") != NULL);
+        s->registered_ok = 1;
+        free(wd); free(plain); qjson_free(doc);
+        *status = 204;
+        return;
+    }
+    *status = 500;
+}
+
+static int test_pin_cb(char *pin_out, size_t pin_cap, void *ud) {
+    q_strlcpy(pin_out, (const char *)ud, pin_cap);
+    return 0;
+}
+
+static void test_pairing_and_credentials(const uint8_t *cert_der, size_t cert_len) {
+    /* 1. Happy path pairing */
+    mock_pair_server_t srv;
+    pair_server_init(&srv, "12345678", 0, cert_der, cert_len);
+    mock_transport_t *mt = mock_transport_new(pair_server_handler, &srv, cert_der, cert_len);
+
+    char *cid = NULL, *priv = NULL, *pub = NULL;
+    uint8_t *got_cert = NULL;
+    size_t got_cert_len = 0;
+    quaderno_error_t err;
+    quaderno_err_t rc = quaderno_register("127.0.0.1", test_pin_cb, (void *)"12345678\n",
+                                          &mt->vtable, &cid, &priv, &pub,
+                                          &got_cert, &got_cert_len, &err);
+    assert(rc == QUADERNO_OK);
+    assert(srv.registered_ok == 1);
+    assert(strcmp(cid, srv.registered_client_id) == 0);
+    assert(got_cert_len == cert_len && memcmp(got_cert, cert_der, cert_len) == 0);
+
+    /* 2. Credentials save/load round-trip in temp dir */
+    char tmpl[] = "/tmp/libquaderno_test_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir != NULL);
+    assert(q_creds_exists(dir) == 0);
+    assert(q_creds_save(dir, cid, priv, pub, got_cert, got_cert_len, "850000302014492", &err) == QUADERNO_OK);
+    assert(q_creds_exists(dir) == 1);
+
+    char keypath[256];
+    snprintf(keypath, sizeof(keypath), "%s/privatekey.dat", dir);
+    struct stat st;
+    assert(stat(keypath, &st) == 0 && (st.st_mode & 0777) == 0600);
+
+    q_creds_t loaded;
+    memset(&loaded, 0, sizeof(loaded));
+    assert(q_creds_load(dir, &loaded, &err) == QUADERNO_OK);
+    assert(strcmp(loaded.client_id, cid) == 0);
+    assert(strcmp(loaded.private_key_pem, priv) == 0);
+    assert(strcmp(loaded.serial, "850000302014492") == 0);
+    assert(loaded.pinned_cert_len == cert_len && memcmp(loaded.pinned_cert_der, cert_der, cert_len) == 0);
+    q_creds_free(&loaded);
+
+    /* Cleanup temp dir */
+    const char *files[] = { "deviceid.dat", "privatekey.dat", "publickey.dat", "devicecert.bin", "serial.dat" };
+    for (size_t i = 0; i < 5; ++i) {
+        snprintf(keypath, sizeof(keypath), "%s/%s", dir, files[i]);
+        unlink(keypath);
+    }
+    rmdir(dir);
+
+    free(cid); free(priv); free(pub); free(got_cert);
+    free(srv.wrapped_es_cert);
+    mock_destroy(mt);
+
+    /* 3. Wrong PIN -> QUADERNO_ERR_WRONG_PIN */
+    pair_server_init(&srv, "12345678", 1, cert_der, cert_len);
+    mt = mock_transport_new(pair_server_handler, &srv, cert_der, cert_len);
+    rc = quaderno_register("127.0.0.1", test_pin_cb, (void *)"00000000",
+                           &mt->vtable, &cid, &priv, NULL, NULL, NULL, &err);
+    assert(rc == QUADERNO_ERR_WRONG_PIN);
+    assert(err.http_status == 403 && strcmp(err.device_code, "40301") == 0);
+    mock_destroy(mt);
+
+    printf("  [PASS] 4-step DH+PIN pairing, wrong-PIN mapping & 0600 credential persistence\n");
+}
+
+/* ==========================================================================
+ * Test 3: Auth, automatic 401 re-auth, cert pinning, error mapping & API v2.1
+ * ========================================================================== */
+
+typedef struct api_mock_state {
+    int  auth_count;
+    int  force_401_once;
+    int  seen_range_header;
+    int  seen_open2_string_page;
+    int  seen_use_mode_wire;
+    int  seen_annot_perm_wire;
+    int  seen_force_delete_folder;
+} api_mock_state_t;
+
+static void api_mock_handler(const mock_req_t *req, void *ud, int *status,
+                             char *extra_hdrs, size_t extra_cap, qbuf_t *resp) {
+    api_mock_state_t *s = (api_mock_state_t *)ud;
+
+    if (strcmp(req->method, "GET") == 0 && strncmp(req->path, "/auth/nonce/", 12) == 0) {
+        qbuf_append_str(resp, "{\"nonce\":\"nonce-xyz\"}");
+        return;
+    }
+    if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/auth") == 0) {
+        s->auth_count++;
+        *status = 204;
+        snprintf(extra_hdrs, extra_cap, "Set-Cookie: Credentials=tok-%d; Path=/\r\n", s->auth_count);
+        return;
+    }
+
+    if (s->force_401_once) {
+        s->force_401_once = 0;
+        *status = 401;
+        qbuf_append_str(resp, "{\"error_code\":\"40100\",\"message\":\"expired\"}");
+        return;
+    }
+
+    if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/ping") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/api_version") == 0) {
+        qbuf_append_str(resp, "{\"value\":\"2.1\"}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/resolve/entry/Document%2Fa.pdf") == 0) {
+        qbuf_append_str(resp, "{\"entry_id\":\"d1\",\"entry_name\":\"a.pdf\",\"entry_path\":\"Document/a.pdf\",\"entry_type\":\"document\",\"file_size\":\"100\"}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/resolve/entry/path/Document%2Fa.pdf") == 0) {
+        qbuf_append_str(resp, "{\"entry_id\":\"d1\",\"entry_name\":\"a.pdf\",\"entry_path\":\"Document/a.pdf\",\"entry_type\":\"document\",\"ext_id\":\"ext-1\"}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/resolve/entry/ext_id/ext-1") == 0) {
+        qbuf_append_str(resp, "{\"entry_id\":\"d1\",\"entry_name\":\"a.pdf\",\"entry_path\":\"Document/a.pdf\",\"entry_type\":\"document\",\"ext_id\":\"ext-1\"}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/documents2/d1") == 0) {
+        qbuf_append_str(resp, "{\"entry_id\":\"d1\",\"entry_name\":\"a.pdf\",\"entry_type\":\"document\",\"total_page\":\"10\",\"current_page\":\"3\"}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/folders2/f1") == 0) {
+        qbuf_append_str(resp, "{\"entry_id\":\"f1\",\"entry_name\":\"Books\",\"entry_path\":\"Document/Books/\",\"entry_type\":\"folder\"}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/folders/root/entries2?offset=0&limit=500") == 0) {
+        qbuf_append_str(resp, "{\"count\":\"3\",\"entry_list\":["
+                              "{\"entry_id\":\"e1\",\"entry_name\":\"1.pdf\",\"entry_type\":\"document\"},"
+                              "{\"entry_id\":\"e2\",\"entry_name\":\"2.pdf\",\"entry_type\":\"document\"}]}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/folders/root/entries2?offset=2&limit=500") == 0) {
+        qbuf_append_str(resp, "{\"count\":\"3\",\"entry_list\":["
+                              "{\"entry_id\":\"e3\",\"entry_name\":\"3.pdf\",\"entry_type\":\"document\"}]}");
+    } else if (strcmp(req->method, "GET") == 0 && strncmp(req->path, "/documents2?", 12) == 0) {
+        assert(strstr(req->path, "origin_folder_id=f1") != NULL);
+        assert(strstr(req->path, "fields=entry_id%2Ctitle") != NULL);
+        qbuf_append_str(resp, "{\"count\":\"1\",\"entry_list\":[{\"entry_id\":\"d1\",\"title\":\"Paper\",\"entry_type\":\"document\"}]}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/documents/d1/file") == 0) {
+        char rng[64] = { 0 };
+        if (find_header(req->headers, "Range", rng, sizeof(rng))) {
+            assert(strcmp(rng, "bytes=2-5") == 0);
+            s->seen_range_header = 1;
+            *status = 206;
+            qbuf_append_str(resp, "DF-1");
+        } else {
+            qbuf_append_str(resp, "%PDF-1.7");
+        }
+    } else if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/documents2") == 0) {
+        assert(strstr(req->body, "\"ext_id\":\"ext-up\"") != NULL);
+        qbuf_append_str(resp, "{\"document_id\":\"d-new\"}");
+    } else if (strcmp(req->method, "PUT") == 0 && strncmp(req->path, "/documents/d-new/file?", 22) == 0) {
+        assert(strstr(req->body, "HELLO-PDF") != NULL);
+        qbuf_append_str(resp, "{\"completed\":\"yes\",\"current_bytes\":\"9\",\"received_bytes\":\"9\",\"file_revision\":\"rev1\"}");
+    } else if (strcmp(req->method, "PUT") == 0 && strncmp(req->path, "/documents/d1/file?", 19) == 0) {
+        assert(strstr(req->path, "target_revision=rev1") != NULL);
+        assert(strstr(req->path, "file_hash=abc") != NULL);
+        qbuf_append_str(resp, "{\"completed\":\"yes\",\"current_bytes\":\"9\",\"received_bytes\":\"9\",\"file_revision\":\"rev2\"}");
+    } else if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/documents2/d1") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/documents/d1/copy") == 0) {
+        qbuf_append_str(resp, "{\"document_id\":\"d-copy\"}");
+    } else if (strcmp(req->method, "DELETE") == 0 && strcmp(req->path, "/documents/d1") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/folders") == 0) {
+        qbuf_append_str(resp, "{\"folder_id\":\"f-new\"}");
+    } else if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/folders/f-new") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "DELETE") == 0 && strcmp(req->path, "/folders/f-new") == 0) {
+        if (strstr(req->body, "\"force_delete_flag\":\"true\"") != NULL) {
+            s->seen_force_delete_folder = 1;
+            *status = 204;
+        } else {
+            *status = 400;
+            qbuf_append_str(resp, "{\"error_code\":\"40018\",\"message\":\"folder not empty\"}");
+        }
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/documents/d1/annotations/2") == 0) {
+        qbuf_append_str(resp, "<svg/>");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/documents/d1/attribute") == 0) {
+        qbuf_append_str(resp, "{\"tag\":\"work\"}");
+    } else if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/documents/d1/attribute") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "DELETE") == 0 && strcmp(req->path, "/documents/d1/attribute") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/viewer/controls/open2") == 0) {
+        assert(strstr(req->body, "\"page\":\"3\"") != NULL);
+        s->seen_open2_string_page = 1;
+        *status = 204;
+    } else if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/viewer/controls/open2_confirm") == 0) {
+        assert(strstr(req->body, "confirm_dialog_params") != NULL);
+        *status = 204;
+    } else if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/viewer/controls/transfer/documents_view") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/viewer/controls/transfer/folder_view") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/viewer/status/current_viewing") == 0) {
+        qbuf_append_str(resp, "{\"orientation\":\"portlait\",\"view_mode\":\"single\",\"views\":[{\"entry_id\":\"d1\",\"title\":\"A\",\"display_mode\":\"single\",\"position\":\"left\",\"current_page\":\"3\",\"total_page\":\"10\"}]}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/viewer/status/preset_marks") == 0) {
+        qbuf_append_str(resp, "{\"pattern_list\":[{\"pattern\":\"star\"},{\"pattern\":\"asterisk\"}]}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/viewer/configs/note_templates") == 0) {
+        qbuf_append_str(resp, "{\"template_list\":[{\"note_template_id\":\"t1\",\"template_name\":\"Grid\",\"is_modifiable\":\"true\"}]}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/viewer/configs/note_templates/t1") == 0) {
+        qbuf_append_str(resp, "{\"note_template_id\":\"t1\",\"template_name\":\"Grid\",\"is_modifiable\":\"false\"}");
+    } else if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/viewer/configs/note_templates") == 0) {
+        qbuf_append_str(resp, "{\"note_template_id\":\"t-new\"}");
+    } else if (strcmp(req->method, "PUT") == 0 && strncmp(req->path, "/viewer/configs/note_templates/t-new/file?", 42) == 0) {
+        qbuf_append_str(resp, "{\"completed\":\"yes\",\"current_bytes\":\"9\",\"received_bytes\":\"9\"}");
+    } else if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/viewer/configs/note_templates/t-new") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "DELETE") == 0 && strcmp(req->path, "/viewer/configs/note_templates/t-new") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/system/status/battery") == 0) {
+        qbuf_append_str(resp, "{\"level\":\"75\",\"status\":\"charging\",\"health\":\"good\",\"plugged\":\"usb\",\"pen\":\"none\",\"icon_type\":\"normal\"}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/system/status/storage") == 0) {
+        qbuf_append_str(resp, "{\"capacity\":\"16000\",\"available\":\"12000\"}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/system/status/firmware_version") == 0) {
+        qbuf_append_str(resp, "{\"value\":\"2.2.09.11030FP\",\"model_name\":\"QUADERNO A4\"}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/system/status/mac_address") == 0) {
+        qbuf_append_str(resp, "{\"value\":\"aa:bb:cc:dd:ee:ff\"}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/system/status/document_process") == 0) {
+        qbuf_append_str(resp, "{\"status\":\"idle\"}");
+    } else if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/system/controls/abort_document_process?content_id=c1") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/system/configs3") == 0) {
+        qbuf_append_str(resp, "{\"owner\":{\"value\":\"Ada\"}}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/system/configs/use_mode") == 0) {
+        qbuf_append_str(resp, "{\"use_mode\":\"normal\"}");
+    } else if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/system/configs/use_mode") == 0) {
+        assert(strcmp(req->body, "{\"use_mode\":\"kiosk\"}") == 0);
+        s->seen_use_mode_wire = 1;
+        *status = 204;
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/system/configs/annotations_permission") == 0) {
+        qbuf_append_str(resp, "{\"deletable\":\"yes\"}");
+    } else if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/system/configs/annotations_permission") == 0) {
+        assert(strcmp(req->body, "{\"deletable\":\"no\"}") == 0);
+        s->seen_annot_perm_wire = 1;
+        *status = 204;
+    } else if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/system/configs/datetime") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/system/status/wifi_state") == 0) {
+        qbuf_append_str(resp, "{\"ssid\":\"HomeWiFi\",\"security\":\"psk\",\"frequency_band\":\"5ghz\",\"rssi_level\":\"4\",\"state\":\"connected\"}");
+    } else if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/system/controls/wifi_accesspoints/scan") == 0) {
+        qbuf_append_str(resp, "{\"aplist\":[{\"ssid\":\"Net1\",\"security\":\"psk\",\"frequency_band\":\"2.4ghz\",\"rssi_level\":\"3\",\"state\":\"none\"}]}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/system/configs/wifi_accesspoints") == 0) {
+        qbuf_append_str(resp, "{\"aplist\":[]}");
+    } else if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/system/controls/wifi_accesspoints/register") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "DELETE") == 0 && strcmp(req->path, "/system/configs/wifi_accesspoints/HomeWiFi/psk") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/system/configs/pen_buttons_function?assigning_only=true") == 0) {
+        qbuf_append_str(resp, "{\"buttons\":[]}");
+    } else if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/system/configs/pen_buttons_function") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/system/configs/certificates/ca") == 0) {
+        qbuf_append_str(resp, "{\"certificate_list\":[]}");
+    } else if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/system/configs/certificates/ca") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/system/configs/certificates/client") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "DELETE") == 0 && strcmp(req->path, "/system/configs/certificates") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/system/controls/screen_shot") == 0) {
+        qbuf_append_str(resp, "PNGDATA");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/system/controls/screen_shot2?format=jpeg") == 0) {
+        qbuf_append_str(resp, "JPGDATA");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/system/controls/pastlog") == 0) {
+        qbuf_append_str(resp, "LOGDATA");
+    } else if (strcmp(req->method, "PUT") == 0 && strncmp(req->path, "/system/controls/update_firmware/file?", 38) == 0) {
+        qbuf_append_str(resp, "{\"completed\":\"yes\",\"current_bytes\":\"9\",\"received_bytes\":\"9\"}");
+    } else if (strcmp(req->method, "PUT") == 0 && strncmp(req->path, "/system/controls/", 17) == 0
+               && strcmp(req->path, "/system/controls/indicate/ind-1") != 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/system/controls/indicate") == 0) {
+        qbuf_append_str(resp, "{\"value\":\"ind-1\"}");
+    } else if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/system/controls/indicate/ind-1") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "DELETE") == 0 && strcmp(req->path, "/system/controls/indicate/ind-1") == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/system/controls/update_firmware/precheck") == 0) {
+        qbuf_append_str(resp, "{\"battery\":\"ok\",\"image_file\":\"ok\"}");
+    } else if (strcmp(req->method, "PUT") == 0 && strncmp(req->path, "/notify/", 8) == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "POST") == 0 && strncmp(req->path, "/custom_apps/install?", 21) == 0) {
+        *status = 204;
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/err/404") == 0) {
+        *status = 404; qbuf_append_str(resp, "{\"error_code\":\"40400\"}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/err/423") == 0) {
+        *status = 423; qbuf_append_str(resp, "{\"error_code\":\"42300\"}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/err/507") == 0) {
+        *status = 507; qbuf_append_str(resp, "{\"error_code\":\"50700\"}");
+    } else {
+        fprintf(stderr, "UNEXPECTED ROUTE: %s %s\n", req->method, req->path);
+        *status = 500;
+    }
+}
+
+static size_t collect_buf_cb(const void *data, size_t len, void *ud) {
+    qbuf_t *b = (qbuf_t *)ud;
+    qbuf_append(b, data, len);
+    return len;
+}
+
+static void test_api_and_auth(const uint8_t *cert_der, size_t cert_len) {
+    char *priv = NULL, *pub = NULL;
+    assert(q_crypto_generate_keypair(&priv, &pub) == 0);
+    free(pub);
+
+    /* 1. Cert pin mismatch -> QUADERNO_ERR_CERT */
+    api_mock_state_t st;
+    memset(&st, 0, sizeof(st));
+    uint8_t bad_pin[4] = { 1, 2, 3, 4 };
+    mock_transport_t *mt_bad = mock_transport_new(api_mock_handler, &st, cert_der, cert_len);
+    quaderno_options_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.addr = "127.0.0.1";
+    opts.conn_mode = QUADERNO_CONN_DIRECT;
+    opts.client_id = "cid-1";
+    opts.private_key_pem = priv;
+    opts.pinned_cert_der = bad_pin;
+    opts.pinned_cert_len = sizeof(bad_pin);
+    opts.transport = &mt_bad->vtable;
+    quaderno_error_t err;
+    assert(quaderno_connect(&opts, &err) == NULL);
+    assert(err.code == QUADERNO_ERR_CERT);
+
+    /* 2. Valid cert pin + full API v2.1 coverage */
+    memset(&st, 0, sizeof(st));
+    mock_transport_t *mt = mock_transport_new(api_mock_handler, &st, cert_der, cert_len);
+    opts.pinned_cert_der = cert_der;
+    opts.pinned_cert_len = cert_len;
+    opts.transport = &mt->vtable;
+    quaderno_t *dev = quaderno_connect(&opts, &err);
+    assert(dev != NULL && st.auth_count == 1);
+
+    /* Automatic single re-auth on HTTP 401 */
+    st.force_401_once = 1;
+    assert(quaderno_ping(dev) == QUADERNO_OK);
+    assert(st.auth_count == 2);
+
+    /* Error code mapping */
+    char *raw = NULL;
+    assert(quaderno_request_json(dev, "GET", "/err/404", NULL, &raw) == QUADERNO_ERR_NOT_FOUND);
+    assert(quaderno_request_json(dev, "GET", "/err/423", NULL, &raw) == QUADERNO_ERR_LOCKED);
+    assert(quaderno_request_json(dev, "GET", "/err/507", NULL, &raw) == QUADERNO_ERR_STORAGE_FULL);
+
+    char ver[32];
+    assert(quaderno_api_version(dev, ver, sizeof(ver)) == QUADERNO_OK && strcmp(ver, "2.1") == 0);
+
+    /* Resolve, get, list_folder pagination, search */
+    quaderno_entry_t e;
+    assert(quaderno_resolve(dev, "a.pdf", 0, &e) == QUADERNO_OK && strcmp(e.id, "d1") == 0);
+    quaderno_entry_free(&e);
+    assert(quaderno_resolve(dev, "a.pdf", 1, &e) == QUADERNO_OK && strcmp(e.ext_id, "ext-1") == 0);
+    quaderno_entry_free(&e);
+    assert(quaderno_resolve_ext_id(dev, "ext-1", &e) == QUADERNO_OK && strcmp(e.id, "d1") == 0);
+    quaderno_entry_free(&e);
+    assert(quaderno_get_document(dev, "d1", 1, &e) == QUADERNO_OK && e.total_pages == 10 && e.current_page == 3);
+    quaderno_entry_free(&e);
+    assert(quaderno_get_folder(dev, "f1", 1, &e) == QUADERNO_OK && strcmp(e.path, "Document/Books") == 0);
+    quaderno_entry_free(&e);
+
+    quaderno_entry_list_t list;
+    assert(quaderno_list_folder(dev, "root", 1, NULL, NULL, &list) == QUADERNO_OK);
+    assert(list.count == 3 && list.total_count == 3 && strcmp(list.items[2].id, "e3") == 0);
+    quaderno_entry_list_free(&list);
+
+    quaderno_search_opts_t sopts;
+    memset(&sopts, 0, sizeof(sopts));
+    sopts.origin_folder_id = "f1";
+    sopts.fields = "entry_id,title";
+    sopts.use_v2 = 1;
+    assert(quaderno_search(dev, "Paper", &sopts, &list) == QUADERNO_OK && list.count == 1);
+    quaderno_entry_list_free(&list);
+
+    /* Download full & Range 206 */
+    qbuf_t dl; qbuf_init(&dl);
+    int64_t dl_bytes = 0;
+    assert(quaderno_download(dev, "d1", -1, -1, collect_buf_cb, &dl, &dl_bytes) == QUADERNO_OK);
+    assert(dl_bytes == 8 && strcmp(dl.data, "%PDF-1.7") == 0);
+    dl.len = 0;
+    assert(quaderno_download(dev, "d1", 2, 5, collect_buf_cb, &dl, &dl_bytes) == QUADERNO_OK);
+    assert(st.seen_range_header == 1 && dl_bytes == 4 && strcmp(dl.data, "DF-1") == 0);
+
+    /* Temp local file for upload/replace/template/firmware/custom_app */
+    char fpath[] = "/tmp/libquaderno_up_XXXXXX";
+    int fd = mkstemp(fpath);
+    assert(fd >= 0);
+    assert(write(fd, "HELLO-PDF", 9) == 9);
+    close(fd);
+
+    char idbuf[64];
+    assert(quaderno_upload_file(dev, "root", "up.pdf", "ext-up", fpath, idbuf, sizeof(idbuf)) == QUADERNO_OK);
+    assert(strcmp(idbuf, "d-new") == 0);
+    quaderno_upload_result_t ures;
+    assert(quaderno_replace_file(dev, "d1", fpath, "rev1", "abc", &ures) == QUADERNO_OK);
+    assert(ures.completed == 1 && strcmp(ures.file_revision, "rev2") == 0);
+    assert(quaderno_update_document(dev, "d1", "b.pdf", NULL, "ext-2") == QUADERNO_OK);
+    assert(quaderno_copy_document(dev, "d1", "root", "c.pdf", idbuf, sizeof(idbuf)) == QUADERNO_OK);
+    assert(strcmp(idbuf, "d-copy") == 0);
+    assert(quaderno_delete_document(dev, "d1", "rev2") == QUADERNO_OK);
+
+    /* Folders */
+    assert(quaderno_create_folder(dev, "root", "Sub", NULL, idbuf, sizeof(idbuf)) == QUADERNO_OK);
+    assert(strcmp(idbuf, "f-new") == 0);
+    assert(quaderno_update_folder(dev, "f-new", "Sub2", NULL, NULL) == QUADERNO_OK);
+    assert(quaderno_delete_folder(dev, "f-new", 0) == QUADERNO_ERR_HTTP);
+    assert(strcmp(quaderno_last_error(dev)->device_code, "40018") == 0);
+    assert(quaderno_delete_folder(dev, "f-new", 1) == QUADERNO_OK && st.seen_force_delete_folder == 1);
+
+    /* Annotations & attributes */
+    dl.len = 0;
+    assert(quaderno_download_annotation(dev, "d1", 2, collect_buf_cb, &dl, &dl_bytes) == QUADERNO_OK);
+    assert(strcmp(dl.data, "<svg/>") == 0);
+    assert(quaderno_get_attribute_json(dev, "d1", &raw) == QUADERNO_OK && strstr(raw, "work") != NULL);
+    quaderno_free_mem(raw);
+    assert(quaderno_set_attribute_json(dev, "d1", "{\"tag\":\"new\"}") == QUADERNO_OK);
+    assert(quaderno_delete_attribute(dev, "d1") == QUADERNO_OK);
+
+    /* Viewer & templates */
+    assert(quaderno_open(dev, "d1", 3) == QUADERNO_OK && st.seen_open2_string_page == 1);
+    quaderno_confirm_dialog_t cdlg = { "Open?", "Proceed", "Yes", "No" };
+    assert(quaderno_open_confirm(dev, "d1", 3, &cdlg) == QUADERNO_OK);
+    assert(quaderno_show_documents_view(dev, "list", "reading_date_desc") == QUADERNO_OK);
+    assert(quaderno_show_folder_view(dev, "root", "grid", "entry_name_asc") == QUADERNO_OK);
+
+    quaderno_viewing_t vw;
+    assert(quaderno_current_viewing(dev, &vw) == QUADERNO_OK);
+    assert(strcmp(vw.orientation, "portlait") == 0 && vw.count == 1 && vw.views[0].current_page == 3);
+    quaderno_viewing_free(&vw);
+
+    char **marks = NULL; size_t mcount = 0;
+    assert(quaderno_preset_marks(dev, &marks, &mcount) == QUADERNO_OK && mcount == 2);
+    quaderno_string_list_free(marks, mcount);
+
+    quaderno_template_list_t tlist;
+    assert(quaderno_list_templates(dev, &tlist) == QUADERNO_OK && tlist.count == 1 && tlist.items[0].is_modifiable == 1);
+    quaderno_template_list_free(&tlist);
+    quaderno_template_t tpl;
+    assert(quaderno_get_template(dev, "t1", &tpl) == QUADERNO_OK && tpl.is_modifiable == 0);
+    quaderno_template_free(&tpl);
+    assert(quaderno_upload_template(dev, "MyGrid", fpath, idbuf, sizeof(idbuf)) == QUADERNO_OK);
+    assert(strcmp(idbuf, "t-new") == 0);
+    assert(quaderno_rename_template(dev, "t-new", "MyGrid2") == QUADERNO_OK);
+    assert(quaderno_delete_template(dev, "t-new") == QUADERNO_OK);
+
+    /* System status, configs, Wi-Fi, pen buttons, certs */
+    quaderno_battery_t bat;
+    assert(quaderno_battery(dev, &bat) == QUADERNO_OK && bat.level == 75);
+    quaderno_storage_t stor;
+    assert(quaderno_storage(dev, &stor) == QUADERNO_OK && stor.capacity == 16000 && stor.available == 12000);
+    char fwv[64], mod[64], mac[32], cfg[64];
+    assert(quaderno_firmware_version(dev, fwv, sizeof(fwv), mod, sizeof(mod)) == QUADERNO_OK);
+    assert(strcmp(fwv, "2.2.09.11030FP") == 0 && strcmp(mod, "QUADERNO A4") == 0);
+    assert(quaderno_mac_address(dev, mac, sizeof(mac)) == QUADERNO_OK && strcmp(mac, "aa:bb:cc:dd:ee:ff") == 0);
+    assert(quaderno_document_process_json(dev, &raw) == QUADERNO_OK); quaderno_free_mem(raw);
+    assert(quaderno_abort_document_process(dev, "c1") == QUADERNO_OK);
+    assert(quaderno_get_configs_json(dev, 3, &raw) == QUADERNO_OK); quaderno_free_mem(raw);
+    assert(quaderno_get_config(dev, "use_mode", cfg, sizeof(cfg)) == QUADERNO_OK && strcmp(cfg, "normal") == 0);
+    assert(quaderno_set_config(dev, "use_mode", "kiosk") == QUADERNO_OK && st.seen_use_mode_wire == 1);
+    assert(quaderno_get_config(dev, "annotations_permission", cfg, sizeof(cfg)) == QUADERNO_OK && strcmp(cfg, "yes") == 0);
+    assert(quaderno_set_config(dev, "annotations_permission", "no") == QUADERNO_OK && st.seen_annot_perm_wire == 1);
+    assert(quaderno_set_time(dev, "2026-11-25T12:00:00Z") == QUADERNO_OK);
+
+    quaderno_wifi_ap_t ap;
+    assert(quaderno_wifi_state(dev, &ap) == QUADERNO_OK && strcmp(ap.ssid, "HomeWiFi") == 0);
+    quaderno_wifi_ap_list_t aplist;
+    assert(quaderno_wifi_scan(dev, &aplist) == QUADERNO_OK && aplist.count == 1);
+    quaderno_wifi_ap_list_free(&aplist);
+    assert(quaderno_wifi_list_json(dev, &raw) == QUADERNO_OK); quaderno_free_mem(raw);
+    quaderno_wifi_config_t wcfg;
+    memset(&wcfg, 0, sizeof(wcfg));
+    wcfg.ssid = "HomeWiFi"; wcfg.security = "psk"; wcfg.passwd = "secret";
+    assert(quaderno_wifi_add(dev, &wcfg) == QUADERNO_OK);
+    assert(quaderno_wifi_delete(dev, "HomeWiFi", "psk") == QUADERNO_OK);
+
+    assert(quaderno_pen_buttons_json(dev, 1, 0, &raw) == QUADERNO_OK); quaderno_free_mem(raw);
+    assert(quaderno_set_pen_buttons_json(dev, "{\"buttons\":[]}") == QUADERNO_OK);
+    assert(quaderno_certs_json(dev, 0, &raw) == QUADERNO_OK); quaderno_free_mem(raw);
+    assert(quaderno_install_ca_cert(dev, "CorpCA", "ca.pem", cert_der, cert_len) == QUADERNO_OK);
+    assert(quaderno_install_client_cert(dev, "Client", "c.p12", cert_der, cert_len, "pw") == QUADERNO_OK);
+    assert(quaderno_clear_certs(dev) == QUADERNO_OK);
+
+    /* Controls, screenshots, indications, firmware, notify & custom app */
+    dl.len = 0;
+    assert(quaderno_screenshot(dev, "png", collect_buf_cb, &dl, &dl_bytes) == QUADERNO_OK && strcmp(dl.data, "PNGDATA") == 0);
+    dl.len = 0;
+    assert(quaderno_screenshot(dev, "jpeg", collect_buf_cb, &dl, &dl_bytes) == QUADERNO_OK && strcmp(dl.data, "JPGDATA") == 0);
+    dl.len = 0;
+    assert(quaderno_download_pastlog(dev, collect_buf_cb, &dl, &dl_bytes) == QUADERNO_OK && strcmp(dl.data, "LOGDATA") == 0);
+    qbuf_free(&dl);
+
+    assert(quaderno_sleep(dev) == QUADERNO_OK);
+    assert(quaderno_wake(dev) == QUADERNO_OK);
+    assert(quaderno_reboot(dev) == QUADERNO_OK);
+    assert(quaderno_shutdown(dev) == QUADERNO_OK);
+    assert(quaderno_reset_configs(dev) == QUADERNO_OK);
+    assert(quaderno_clear_documents(dev) == QUADERNO_OK);
+
+    quaderno_dialog_t dlg = { "Sync", "Working...", "Cancel" };
+    assert(quaderno_indicate(dev, &dlg, 1, idbuf, sizeof(idbuf)) == QUADERNO_OK && strcmp(idbuf, "ind-1") == 0);
+    assert(quaderno_update_indication(dev, "ind-1", &dlg, 0) == QUADERNO_OK);
+    assert(quaderno_dismiss_indication(dev, "ind-1") == QUADERNO_OK);
+
+    quaderno_firmware_precheck_t pre;
+    assert(quaderno_firmware_precheck(dev, &pre) == QUADERNO_OK && strcmp(pre.battery, "ok") == 0);
+    assert(quaderno_upload_firmware(dev, fpath, &ures) == QUADERNO_OK && ures.completed == 1);
+    assert(quaderno_start_firmware_update(dev) == QUADERNO_OK);
+
+    assert(quaderno_notify_login_result(dev, 1) == QUADERNO_OK);
+    assert(quaderno_notify_logout_result(dev, 0) == QUADERNO_OK);
+    assert(quaderno_notify_force_assigned(dev, "true") == QUADERNO_OK);
+    assert(quaderno_install_custom_app(dev, fpath, "app1", "sig", "ek", "iv") == QUADERNO_OK);
+
+    unlink(fpath);
+    quaderno_free(dev);
+    free(priv);
+    printf("  [PASS] auth, 401 re-auth, cert pinning, error mapping & all API v2.1 endpoints\n");
+}
+
+int main(void) {
+    printf("Running libquaderno C11 test suite...\n");
+    uint8_t *cert_der = NULL;
+    size_t cert_len = 0;
+    make_self_signed_cert_der(&cert_der, &cert_len);
+
+    test_ipv6_and_utils();
+    test_pairing_and_credentials(cert_der, cert_len);
+    test_api_and_auth(cert_der, cert_len);
+
+    free(cert_der);
+    printf("test_libquaderno: ALL PASSED\n");
+    return 0;
+}

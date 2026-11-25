@@ -1,0 +1,31 @@
+# Build artifacts
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.lib
+*.obj
+*.exe
+*.pdb
+
+# CMake / out-of-tree builds
+build/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+compile_commands.json
+
+# Test binaries
+tests/test_libquaderno
+tests/test_cpp_wrapper
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~

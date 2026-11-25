@@ -1,0 +1,265 @@
+/*
+ * json.c — Dynamic byte buffer, string/URL utilities, and yyjson-backed JSON DOM.
+ *
+ * By default, vendors yyjson 0.13.0 with `yyjson_api` defined as `static` so
+ * zero yyjson symbols are exported from libquaderno (preventing static/dynamic
+ * symbol collisions with host applications that also link yyjson).
+ * Define QUADERNO_USE_SYSTEM_YYJSON to link against a system yyjson instead.
+ */
+
+#include "internal.h"
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(QUADERNO_USE_SYSTEM_YYJSON)
+#  include <yyjson.h>
+#else
+#  define yyjson_api static
+#  define YYJSON_DISABLE_WRITER 1
+#  define YYJSON_DISABLE_INCR_READER 1
+#  define YYJSON_DISABLE_FILE 1
+#  define YYJSON_DISABLE_UTILS 1
+#  define YYJSON_DISABLE_NON_STANDARD 1
+#  define YYJSON_READER_DEPTH_LIMIT 64
+#  if defined(__GNUC__) || defined(__clang__)
+#    pragma GCC diagnostic push
+#    pragma GCC diagnostic ignored "-Wunused-function"
+#    pragma GCC diagnostic ignored "-Wunused-parameter"
+#    pragma GCC diagnostic ignored "-Wsign-compare"
+#    pragma GCC diagnostic ignored "-Wtype-limits"
+#  elif defined(_MSC_VER)
+#    pragma warning(push)
+#    pragma warning(disable : 4505)
+#  endif
+#  include "yyjson.c"
+#  if defined(__GNUC__) || defined(__clang__)
+#    pragma GCC diagnostic pop
+#  elif defined(_MSC_VER)
+#    pragma warning(pop)
+#  endif
+#endif
+
+/* --- String / error helpers --------------------------------------------------- */
+
+char *q_strdup(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+    char *p = malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+
+void q_strlcpy(char *dst, const char *src, size_t cap) {
+    if (!dst || cap == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+void q_err_clear(quaderno_error_t *e) {
+    if (!e) return;
+    memset(e, 0, sizeof(*e));
+    e->code = QUADERNO_OK;
+}
+
+quaderno_err_t q_err_set(quaderno_error_t *e, quaderno_err_t code, int http_status,
+                         const char *device_code, const char *fmt, ...) {
+    if (!e) return code;
+    e->code = code;
+    e->http_status = http_status;
+    q_strlcpy(e->device_code, device_code ? device_code : "", sizeof(e->device_code));
+    if (fmt) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(e->message, sizeof(e->message), fmt, ap);
+        va_end(ap);
+    } else {
+        e->message[0] = '\0';
+    }
+    return code;
+}
+
+/* --- Dynamic buffer ----------------------------------------------------------- */
+
+void qbuf_init(qbuf_t *b) {
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+void qbuf_free(qbuf_t *b) {
+    free(b->data);
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+int qbuf_reserve(qbuf_t *b, size_t extra) {
+    size_t need = b->len + extra + 1;
+    if (need <= b->cap) return 0;
+    size_t ncap = b->cap ? b->cap * 2 : 128;
+    while (ncap < need) ncap *= 2;
+    char *p = realloc(b->data, ncap);
+    if (!p) return -1;
+    b->data = p;
+    b->cap = ncap;
+    return 0;
+}
+
+int qbuf_append(qbuf_t *b, const void *src, size_t n) {
+    if (qbuf_reserve(b, n) != 0) return -1;
+    if (n > 0) memcpy(b->data + b->len, src, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+    return 0;
+}
+
+int qbuf_append_str(qbuf_t *b, const char *s) {
+    return s ? qbuf_append(b, s, strlen(s)) : 0;
+}
+
+int qbuf_append_fmt(qbuf_t *b, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (n < 0 || qbuf_reserve(b, (size_t)n) != 0) {
+        va_end(ap2);
+        return -1;
+    }
+    vsnprintf(b->data + b->len, (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
+    b->len += (size_t)n;
+    return 0;
+}
+
+int qbuf_append_json_str(qbuf_t *b, const char *s) {
+    if (qbuf_append(b, "\"", 1) != 0) return -1;
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; ++p) {
+        unsigned char c = *p;
+        if (c == '"') { if (qbuf_append(b, "\\\"", 2) != 0) return -1; }
+        else if (c == '\\') { if (qbuf_append(b, "\\\\", 2) != 0) return -1; }
+        else if (c == '\b') { if (qbuf_append(b, "\\b", 2) != 0) return -1; }
+        else if (c == '\f') { if (qbuf_append(b, "\\f", 2) != 0) return -1; }
+        else if (c == '\n') { if (qbuf_append(b, "\\n", 2) != 0) return -1; }
+        else if (c == '\r') { if (qbuf_append(b, "\\r", 2) != 0) return -1; }
+        else if (c == '\t') { if (qbuf_append(b, "\\t", 2) != 0) return -1; }
+        else if (c < 0x20) { if (qbuf_append_fmt(b, "\\u%04x", c) != 0) return -1; }
+        else { if (qbuf_append(b, &c, 1) != 0) return -1; }
+    }
+    return qbuf_append(b, "\"", 1);
+}
+
+int qbuf_append_url_enc(qbuf_t *b, const char *s) {
+    static const char HEX[] = "0123456789ABCDEF";
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; ++p) {
+        unsigned char c = *p;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '~') {
+            if (qbuf_append(b, &c, 1) != 0) return -1;
+        } else {
+            char esc[3] = { '%', HEX[c >> 4], HEX[c & 0x0f] };
+            if (qbuf_append(b, esc, 3) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
+/* --- yyjson-backed DOM wrapper ------------------------------------------------ */
+
+qjson_doc_t *qjson_parse(const char *src, size_t len) {
+    if (!src) return NULL;
+    return (qjson_doc_t *)yyjson_read(src, len, 0);
+}
+
+void qjson_free(qjson_doc_t *doc) {
+    if (doc) yyjson_doc_free((yyjson_doc *)doc);
+}
+
+const qjson_val_t *qjson_root(const qjson_doc_t *doc) {
+    return doc ? (const qjson_val_t *)yyjson_doc_get_root((yyjson_doc *)doc) : NULL;
+}
+
+int qjson_is_obj(const qjson_val_t *v) {
+    return yyjson_is_obj((yyjson_val *)v) ? 1 : 0;
+}
+
+int qjson_is_arr(const qjson_val_t *v) {
+    return yyjson_is_arr((yyjson_val *)v) ? 1 : 0;
+}
+
+size_t qjson_arr_len(const qjson_val_t *arr) {
+    return yyjson_arr_size((yyjson_val *)arr);
+}
+
+void qjson_arr_iter_init(const qjson_val_t *arr, qjson_arr_iter_t *it) {
+    yyjson_arr_iter yit = yyjson_arr_iter_with((yyjson_val *)arr);
+    it->idx = yit.idx;
+    it->max = yit.max;
+    it->cur = (const qjson_val_t *)yit.cur;
+}
+
+const qjson_val_t *qjson_arr_iter_next(qjson_arr_iter_t *it) {
+    yyjson_arr_iter yit;
+    yit.idx = it->idx;
+    yit.max = it->max;
+    yit.cur = (yyjson_val *)it->cur;
+    yyjson_val *v = yyjson_arr_iter_next(&yit);
+    it->idx = yit.idx;
+    it->max = yit.max;
+    it->cur = (const qjson_val_t *)yit.cur;
+    return (const qjson_val_t *)v;
+}
+
+const qjson_val_t *qjson_get(const qjson_val_t *obj, const char *key) {
+    if (!obj || !key) return NULL;
+    return (const qjson_val_t *)yyjson_obj_get((yyjson_val *)obj, key);
+}
+
+const char *qjson_str(const qjson_val_t *obj, const char *key) {
+    const qjson_val_t *v = qjson_get(obj, key);
+    return yyjson_get_str((yyjson_val *)v);
+}
+
+int qjson_int64(const qjson_val_t *obj, const char *key, int64_t *out) {
+    if (!out) return -1;
+    yyjson_val *v = (yyjson_val *)qjson_get(obj, key);
+    if (!v) return -1;
+    if (yyjson_is_sint(v)) {
+        *out = yyjson_get_sint(v);
+        return 0;
+    }
+    if (yyjson_is_uint(v)) {
+        uint64_t u = yyjson_get_uint(v);
+        if (u > (uint64_t)INT64_MAX) return -1;
+        *out = (int64_t)u;
+        return 0;
+    }
+    if (yyjson_is_real(v)) {
+        *out = (int64_t)yyjson_get_real(v);
+        return 0;
+    }
+    if (yyjson_is_str(v)) {
+        const char *s = yyjson_get_str(v);
+        if (s && s[0] != '\0') {
+            char *end = NULL;
+            errno = 0;
+            long long val = strtoll(s, &end, 10);
+            if (errno == 0 && end && *end == '\0') {
+                *out = (int64_t)val;
+                return 0;
+            }
+        }
+    }
+    return -1;
+}
