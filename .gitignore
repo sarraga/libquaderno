@@ -23,6 +23,14 @@ compile_commands.json
 tests/test_libquaderno
 tests/test_cpp_wrapper
 
+# SwiftPM / Xcode
+.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+
 # Editor / OS
 .DS_Store
 .vscode/

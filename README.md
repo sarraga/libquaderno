@@ -59,6 +59,10 @@ ctest --test-dir build --output-on-failure
 
 To build a shared library (`.so` / `.dylib` / `.dll`), configure with `-DBUILD_SHARED_LIBS=ON`.
 
+### SwiftPM & macOS Finder Integration (`FileProvider`)
+
+`libquaderno` ships a root [Package.swift](Package.swift) (`CQuaderno` product) and [include/module.modulemap](include/module.modulemap) for direct Swift import, plus a macOS `NSFileProviderReplicatedExtension` + menu-bar app project in [macos/QuadernoDrive/](macos/QuadernoDrive/README.md).
+
 ## Usage
 
 ### C11 (`quaderno.h`)

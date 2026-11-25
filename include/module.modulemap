@@ -1,0 +1,5 @@
+module CQuaderno {
+    header "quaderno_transport.h"
+    header "quaderno.h"
+    export *
+}
