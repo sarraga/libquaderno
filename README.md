@@ -15,7 +15,16 @@ A fast, native C11/C++17 library — and ready-to-use **`qd` command-line client
 
 `libquaderno` includes **`qd`**, a full-featured native CLI client built on the C++17 API (compatible with the `~/.config/quaderno` credentials of the Python `quaderno` CLI).
 
-### Build & pair
+### Install (Homebrew — macOS & Linux)
+
+```bash
+brew tap sarraga/tap
+brew install libquaderno
+```
+
+This installs `libquaderno`, headers, `libquaderno.pc`, CMake config, the `qd` CLI, `qd(1)` man page, and zsh/bash completions.
+
+### Build & pair from source
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
