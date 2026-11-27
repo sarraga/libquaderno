@@ -52,6 +52,7 @@ void               qjson_arr_iter_init(const qjson_val_t *arr, qjson_arr_iter_t 
 const qjson_val_t *qjson_arr_iter_next(qjson_arr_iter_t *it);
 const qjson_val_t *qjson_get(const qjson_val_t *obj, const char *key);
 const char        *qjson_str(const qjson_val_t *obj, const char *key);
+int                qjson_opt_str(const qjson_val_t *obj, const char *key, const char **out);
 int                qjson_int64(const qjson_val_t *obj, const char *key, int64_t *out);
 
 /* --- Error helper ------------------------------------------------------------- */
@@ -64,6 +65,7 @@ quaderno_err_t q_err_set(quaderno_error_t *e, quaderno_err_t code, int http_stat
 
 struct quaderno_session {
     char                 *addr;
+    char                 *config_dir;
     char                 *client_id;
     char                 *private_key_pem;
     uint8_t              *pinned_cert_der;
@@ -71,6 +73,9 @@ struct quaderno_session {
     char                 *cookie;         /* "Credentials=..." value */
     int                   timeout_ms;
     int                   connected;
+    int                   explicit_addr;
+    int                   used_cached_wifi;
+    quaderno_conn_mode_t  conn_mode;
     quaderno_transport_t *transport;
     quaderno_error_t      last_error;
 };
@@ -88,6 +93,9 @@ int q_crypto_pbkdf2_sha256(const uint8_t *pass, size_t pass_len,
 int q_crypto_hmac_sha256(const uint8_t *key, size_t key_len,
                          const uint8_t *data, size_t data_len, uint8_t out[32]);
 int q_crypto_memeq(const void *a, const void *b, size_t n);
+void q_cleanse(void *ptr, size_t n);
+void q_free_secret_str(char *s);
+void q_free_secret_buf(void *p, size_t n);
 int q_crypto_wrap(const uint8_t *plain, size_t plain_len,
                   const uint8_t auth_key[32], const uint8_t kw_key[16],
                   uint8_t **out, size_t *out_len);
@@ -118,11 +126,32 @@ quaderno_err_t qhttp_call(quaderno_t *dev, const char *method, const char *path,
                           quaderno_write_cb stream_cb, void *stream_ud,
                           qhttp_resp_t *resp_out, int allow_reauth);
 
-/* One-shot plain HTTP call on port 8080 (for /register/ endpoints). */
+/* One-shot plain HTTP call on port 8080 (for /register/ endpoints, capped at 1 MiB). */
 quaderno_err_t qhttp_reg_call(quaderno_transport_t *transport, const char *addr,
                               int timeout_ms, const char *method, const char *path,
                               const char *json_body, qhttp_resp_t *resp_out,
                               quaderno_error_t *err);
+
+/* One-shot plain HTTP call with explicit port and response byte cap. */
+quaderno_err_t qhttp_reg_call_ex(quaderno_transport_t *transport, const char *addr,
+                                 uint16_t port, int timeout_ms, size_t max_body_bytes,
+                                 const char *method, const char *path,
+                                 const char *json_body, qhttp_resp_t *resp_out,
+                                 quaderno_error_t *err);
+
+/* TLS 1.2+ certificate pin probe and TCP reachability probe on port 8443. */
+int q_probe_tcp(const char *addr, uint16_t port, int timeout_ms);
+int q_probe_tls_pin(const char *addr, const uint8_t *pinned_der, size_t pinned_len, int timeout_ms);
+
+/* mDNS / Bonjour / Avahi discovery helpers (src/transport/mdns_udp.c) */
+int q_mdns_fetch_serial(const char *addr, uint16_t port, int timeout_ms,
+                        char *serial_out, size_t serial_cap);
+int q_mdns_discover_ex(const char *serial_hint,
+                       const uint8_t *pinned_der, size_t pinned_len,
+                       char *addr_out, size_t addr_cap, int timeout_ms,
+                       char *err_out, size_t err_cap);
+int q_mdns_read_name(const uint8_t *pkt, size_t len, size_t offset,
+                     char *out, size_t out_cap, size_t *end_out);
 
 /* --- Credentials & platform helpers ------------------------------------------- */
 
@@ -141,11 +170,15 @@ quaderno_err_t q_creds_save(const char *dir, const char *client_id,
                             const char *priv_pem, const char *pub_pem,
                             const uint8_t *cert_der, size_t cert_len,
                             const char *serial, quaderno_error_t *err);
+int            q_creds_load_wifi_addr(const char *dir, char *out, size_t out_cap);
+void           q_creds_save_wifi_addr(const char *dir, const char *addr);
+void           q_creds_clear_wifi_addr(const char *dir);
 
 /* Platform helpers (src/platform/paths.c) */
 int   q_mkdir_p(const char *path, int mode);
 int   q_write_file_secure(const char *path, const void *data, size_t len, int private_mode);
 int   q_read_file_all(const char *path, uint8_t **out, size_t *len_out);
 void  q_sleep_ms(int ms);
+int64_t q_now_ms(void);
 
 #endif /* QUADERNO_INTERNAL_H */

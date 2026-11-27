@@ -1,0 +1,24 @@
+# Fujitsu QUADERNO (USB VID 04c5) udev rules for libquaderno / qd.
+# Strictly declarative (no root shell commands): link activation and safe
+# IPv6-link-local-only / RA-disabled policy are handled by NetworkManager
+# (quaderno.nmconnection) or systemd-networkd (99-quaderno.network).
+#
+# Install to /usr/lib/udev/rules.d/60-quaderno.rules (or /etc/udev/rules.d/60-quaderno.rules)
+# and run: sudo udevadm control --reload-rules && sudo udevadm trigger
+
+ACTION=="remove", GOTO="quaderno_end"
+
+# CDC-ACM serial mode (PID 1656):
+#   1) Keep ModemManager from probing and locking the port with AT commands.
+#   2) Grant the active local desktop user read/write access (TAG+="uaccess")
+#      so libquaderno can send the 10-byte CDC-ECM mode-switch frame without sudo.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="04c5", ATTRS{idProduct}=="1656", \
+    ENV{ID_MM_DEVICE_IGNORE}="1", TAG+="uaccess"
+
+# CDC-ECM USB Ethernet mode (PID 1657):
+#   Assign a predictable interface name (quaderno0) matched by
+#   quaderno.nmconnection or 99-quaderno.network.
+SUBSYSTEM=="net", ACTION=="add", ATTRS{idVendor}=="04c5", ATTRS{idProduct}=="1657", \
+    NAME="quaderno%n"
+
+LABEL="quaderno_end"

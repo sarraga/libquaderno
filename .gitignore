@@ -19,7 +19,8 @@ CTestTestfile.cmake
 Testing/
 compile_commands.json
 
-# Test binaries
+# Test & CLI binaries
+qd
 tests/test_libquaderno
 tests/test_cpp_wrapper
 

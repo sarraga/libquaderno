@@ -3,18 +3,20 @@ CXX     ?= g++
 AR      ?= ar
 UNAME_S := $(shell uname -s)
 
-CFLAGS   ?= -std=c11 -O2 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L
+CFLAGS   ?= -std=c11 -O2 -Wall -Wextra -Werror
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Werror
 INCLUDES := -Iinclude -Isrc -Ithird_party/yyjson
 SSL_CFLAGS := $(shell pkg-config --cflags openssl 2>/dev/null)
 SSL_LIBS   := $(shell pkg-config --libs openssl 2>/dev/null || echo "-lssl -lcrypto")
 
+PLATFORM_CFLAGS :=
 PLATFORM_LIBS :=
 ifeq ($(UNAME_S),Darwin)
     USB_SRC := src/platform/usb_macos.c
     PLATFORM_LIBS += -framework IOKit -framework CoreFoundation
 else
     USB_SRC := src/platform/usb_linux.c
+    PLATFORM_CFLAGS += -D_POSIX_C_SOURCE=200809L
 endif
 
 SRCS := \
@@ -34,18 +36,28 @@ SRCS := \
 OBJS := $(SRCS:.c=.o)
 LIB  := libquaderno.a
 
-.PHONY: all test clean
+CLI_SRCS := \
+    examples/quaderno_cli/main.cpp \
+    examples/quaderno_cli/cli_files.cpp \
+    examples/quaderno_cli/cli_device.cpp
+
+.PHONY: all cli test clean
 
 all: $(LIB)
 
+cli: qd
+
+qd: $(CLI_SRCS) $(LIB)
+	$(CXX) $(CXXFLAGS) $(SSL_CFLAGS) $(INCLUDES) $(CLI_SRCS) $(LIB) $(SSL_LIBS) $(PLATFORM_LIBS) -o $@
+
 %.o: %.c
-	$(CC) $(CFLAGS) $(SSL_CFLAGS) $(INCLUDES) -c $< -o $@
+	$(CC) $(CFLAGS) $(PLATFORM_CFLAGS) $(SSL_CFLAGS) $(INCLUDES) -c $< -o $@
 
 $(LIB): $(OBJS)
 	$(AR) rcs $@ $^
 
 tests/test_libquaderno: tests/test_libquaderno.c $(LIB)
-	$(CC) $(CFLAGS) $(SSL_CFLAGS) $(INCLUDES) $< $(LIB) $(SSL_LIBS) $(PLATFORM_LIBS) -o $@
+	$(CC) $(CFLAGS) $(PLATFORM_CFLAGS) $(SSL_CFLAGS) $(INCLUDES) $< $(LIB) $(SSL_LIBS) $(PLATFORM_LIBS) -o $@
 
 tests/test_cpp_wrapper: tests/test_cpp_wrapper.cpp $(LIB)
 	$(CXX) $(CXXFLAGS) $(SSL_CFLAGS) $(INCLUDES) $< $(LIB) $(SSL_LIBS) $(PLATFORM_LIBS) -o $@
@@ -55,4 +67,4 @@ test: tests/test_libquaderno tests/test_cpp_wrapper
 	./tests/test_cpp_wrapper
 
 clean:
-	rm -f $(OBJS) $(LIB) tests/test_libquaderno tests/test_cpp_wrapper
+	rm -f $(OBJS) $(LIB) qd tests/test_libquaderno tests/test_cpp_wrapper

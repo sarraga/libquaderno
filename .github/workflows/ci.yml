@@ -1,0 +1,220 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-gcc:
+    name: Linux GCC (${{ matrix.linkage }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        linkage: [static, shared]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libssl-dev pkg-config
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=${{ matrix.linkage == 'shared' && 'ON' || 'OFF' }} \
+            -DQUADERNO_INSTALL_UDEV_RULES=ON
+
+      - name: Build & test
+        run: |
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+          ./build/qd --version
+
+      - name: Verify exported symbol visibility (shared)
+        if: matrix.linkage == 'shared'
+        run: |
+          leaked=$(nm -D --defined-only build/libquaderno.so.1.0.0 \
+            | awk '$2 ~ /^[TDBR]$/ && $3 !~ /^quaderno_/ && $3 !~ /^(_init|_fini|__bss_start|_edata|_end)$/')
+          if [ -n "$leaked" ]; then
+            echo "Leaked non-quaderno symbols:"
+            echo "$leaked"
+            exit 1
+          fi
+          count=$(nm -D --defined-only build/libquaderno.so.1.0.0 | awk '$2 == "T" && $3 ~ /^quaderno_/' | wc -l)
+          echo "Exported quaderno_* symbols: $count"
+          test "$count" -ge 80
+
+      - name: Stage DESTDIR install & test pkg-config + CMake consumers
+        run: |
+          DESTDIR="$PWD/stage" cmake --install build --prefix /usr
+          test -f stage/usr/include/quaderno.h
+          test -f stage/usr/include/quaderno_transport.h
+          test -f stage/usr/include/quaderno.hpp
+          test -f stage/usr/bin/qd
+          test -f stage/usr/share/man/man1/qd.1
+          test -f stage/usr/share/zsh/site-functions/_qd
+          test -f stage/usr/share/bash-completion/completions/qd
+          test -f stage/usr/lib/udev/rules.d/60-quaderno.rules
+          test -f stage/usr/share/doc/libquaderno/examples/quaderno.nmconnection
+          test -f stage/usr/share/doc/libquaderno/examples/99-quaderno.network
+
+          # Verify pkg-config consumer build
+          PC_DIR=$(dirname "$(find stage/usr -name libquaderno.pc | head -n1)")
+          LIB_DIR=$(dirname "$(find stage/usr -name 'libquaderno.*' | head -n1)")
+          export PKG_CONFIG_PATH="$PC_DIR"
+          PC_FLAGS=$(pkg-config --define-variable=prefix="$PWD/stage/usr" --cflags libquaderno)
+          if [ "${{ matrix.linkage }}" = "shared" ]; then
+            PC_LIBS=$(pkg-config --define-variable=prefix="$PWD/stage/usr" --libs libquaderno)
+            RPATH_FLAG="-Wl,-rpath,$LIB_DIR"
+          else
+            PC_LIBS=$(pkg-config --define-variable=prefix="$PWD/stage/usr" --static --libs libquaderno)
+            RPATH_FLAG=""
+          fi
+          cat > /tmp/consumer.c <<'EOF'
+          #include <quaderno.h>
+          #include <stdio.h>
+          int main(void) {
+              char ip[64];
+              if (quaderno_ipv6_from_serial("850000302014492", ip, sizeof(ip)) != 0) return 1;
+              printf("%s\n", ip);
+              return 0;
+          }
+          EOF
+          cc -std=c11 -Wall -Wextra -Werror /tmp/consumer.c $PC_FLAGS $PC_LIBS $RPATH_FLAG -o /tmp/consumer_c
+          /tmp/consumer_c
+
+          # Verify CMake find_package(libquaderno) consumer build
+          mkdir -p /tmp/cmake_consumer
+          cat > /tmp/cmake_consumer/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(consumer CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          find_package(libquaderno CONFIG REQUIRED)
+          add_executable(app main.cpp)
+          target_link_libraries(app PRIVATE libquaderno::quaderno)
+          EOF
+          cat > /tmp/cmake_consumer/main.cpp <<'EOF'
+          #include <quaderno.hpp>
+          #include <iostream>
+          int main() {
+              std::cout << quaderno::ipv6_from_serial("850000302014492") << "\n";
+              return 0;
+          }
+          EOF
+          cmake -S /tmp/cmake_consumer -B /tmp/cmake_consumer/build \
+            -DCMAKE_PREFIX_PATH="$PWD/stage/usr"
+          cmake --build /tmp/cmake_consumer/build
+          LD_LIBRARY_PATH="$LIB_DIR" /tmp/cmake_consumer/build/app
+
+      - name: Verify Makefile build & test
+        if: matrix.linkage == 'static'
+        run: |
+          make test
+          make clean
+
+      - name: Lint shell completions
+        if: matrix.linkage == 'static'
+        run: bash -n completions/qd.bash
+
+  linux-clang-sanitizers:
+    name: Linux Clang (ASan + UBSan + -Wdocumentation)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build libssl-dev
+
+      - name: Build & test with ASan + UBSan
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -Wdocumentation" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan
+          ctest --test-dir build-asan --output-on-failure
+
+  linux-system-yyjson:
+    name: Linux (system libyyjson)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libssl-dev libyyjson-dev pkg-config
+
+      - name: Configure, build & test with system yyjson
+        run: |
+          cmake -S . -B build-sys -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DQUADERNO_USE_SYSTEM_YYJSON=ON
+          cmake --build build-sys
+          ctest --test-dir build-sys --output-on-failure
+
+  macos:
+    name: macOS (CMake shared+static + SwiftPM)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OpenSSL
+        run: brew install openssl@3
+
+      - name: Build & test static + shared
+        run: |
+          OPENSSL_ROOT=$(brew --prefix openssl@3)
+          cmake -S . -B build-static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT"
+          cmake --build build-static
+          ctest --test-dir build-static --output-on-failure
+          ./build-static/qd --version
+
+          cmake -S . -B build-shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT"
+          cmake --build build-shared
+          ctest --test-dir build-shared --output-on-failure
+
+          leaked=$(nm -gU build-shared/libquaderno.1.0.0.dylib | awk '$2 ~ /^[TDBRS]$/ && $3 !~ /^_quaderno_/')
+          if [ -n "$leaked" ]; then
+            echo "Leaked non-quaderno symbols:"
+            echo "$leaked"
+            exit 1
+          fi
+
+      - name: Build SwiftPM CQuaderno package
+        run: swift build
+
+  windows-msvc:
+    name: Windows MSVC (${{ matrix.linkage }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        linkage: [static, shared]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: |
+          cmake -S . -B build `
+            -DBUILD_SHARED_LIBS=${{ matrix.linkage == 'shared' && 'ON' || 'OFF' }}
+
+      - name: Build & test
+        run: |
+          cmake --build build --config Release
+          ctest --test-dir build -C Release --output-on-failure
+          .\build\Release\qd.exe --version

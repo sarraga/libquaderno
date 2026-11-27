@@ -169,8 +169,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     .appendingPathComponent(UUID().uuidString)
                     .appendingPathExtension("pdf")
 
-                try await s.download(docId: entry.id, to: tmpURL) { bytes in
-                    progress.completedUnitCount = min(bytes, total)
+                do {
+                    try await s.download(docId: entry.id, to: tmpURL) { bytes in
+                        progress.completedUnitCount = min(bytes, total)
+                    }
+                } catch {
+                    try? FileManager.default.removeItem(at: tmpURL)
+                    throw error
                 }
                 progress.completedUnitCount = total
                 completionHandler(tmpURL, QuadernoItem(entry: entry), nil)
@@ -353,13 +358,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         switch qe.code {
         case .notFound:
             return NSFileProviderError(.noSuchItem)
-        case .auth, .cert:
+        case .auth, .cert, .notPaired:
             return NSFileProviderError(.notAuthenticated)
         case .storageFull:
             return NSFileProviderError(.insufficientQuota)
         case .locked:
             return POSIXError(.EBUSY)
-        case .unreachable:
+        case .unreachable, .serialMode, .deviceNotFound:
             return NSFileProviderError(.serverUnreachable)
         default:
             return NSFileProviderError(.cannotSynchronize)

@@ -8,6 +8,7 @@
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 
+#undef NDEBUG
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -62,6 +63,10 @@ struct MockState {
             resp_body = R"({"entry_id":"doc-1","entry_name":"test.pdf","entry_path":"Document/Notes/test.pdf","entry_type":"document","file_size":"42","total_page":"5","current_page":"2"})";
         } else if (method == "GET" && path == "/folders/root/entries2?offset=0&limit=500") {
             resp_body = R"({"count":"1","entry_list":[{"entry_id":"f-1","entry_name":"Notes","entry_path":"Document/Notes/","entry_type":"folder"}]})";
+        } else if (method == "GET" && path == "/folders/root/entries?offset=0&limit=500") {
+            resp_body = R"({"count":"1","entry_list":[{"entry_id":"f-loop","entry_name":"Loop","entry_path":"Document/Loop","entry_type":"folder"}]})";
+        } else if (method == "GET" && path == "/folders/f-loop/entries?offset=0&limit=500") {
+            resp_body = R"({"count":"1","entry_list":[{"entry_id":"root","entry_name":"Document","entry_path":"Document","entry_type":"folder"}]})";
         } else if (method == "GET" && path == "/documents/doc-1/file") {
             resp_body = "%PDF-1.7-CPP";
         } else if (method == "GET" && path == "/system/configs/owner") {
@@ -76,11 +81,28 @@ struct MockState {
             resp_body = R"({"level":"88","status":"discharging","health":"good","plugged":"none","pen":"none","icon_type":"normal"})";
         } else if (method == "GET" && path == "/system/status/storage") {
             resp_body = R"({"capacity":"32000000000","available":"24000000000"})";
+        } else if (method == "GET" && path == "/system/status/firmware_version") {
+            resp_body = R"({"value":"2.2.09.11030FP","model_name":"QUADERNO A4"})";
+        } else if (method == "GET" && path == "/system/status/mac_address") {
+            resp_body = R"({"value":"aa:bb:cc:dd:ee:ff"})";
+        } else if (method == "GET" && path == "/system/status/wifi_state") {
+            resp_body = R"({"ssid":"SG9tZVdpRmk=","security":"psk","frequency_band":"5ghz","rssi_level":"3","state":"connected"})";
+        } else if (method == "GET" && path == "/viewer/status/current_viewing") {
+            resp_body = R"({"orientation":"portlait","view_mode":"single","views":[{"entry_id":"doc-1","title":"Test","current_page":"2","total_page":"5"}]})";
         } else if (method == "GET" && path == "/viewer/status/preset_marks") {
             resp_body = R"({"pattern_list":[{"pattern":"star"},{"pattern":"asterisk"}]})";
+        } else if (method == "POST" && path == "/folders") {
+            resp_body = R"({"folder_id":"f-new"})";
+        } else if (method == "DELETE" && path == "/folders/f-new") {
+            status = 204; status_text = "No Content"; resp_body.clear();
+        } else if (method == "GET" && path == "/system/controls/screen_shot") {
+            resp_body = "PNG-CPP";
         } else if (method == "GET" && path == "/resolve/entry/Document%2Fmissing.pdf") {
             status = 404; status_text = "Not Found";
             resp_body = R"({"error_code":"40400","message":"not found"})";
+        } else if (method == "DELETE" && path == "/documents/locked-1") {
+            status = 423; status_text = "Locked";
+            resp_body = R"({"error_code":"42300","message":"open in viewer"})";
         } else {
             status = 500; status_text = "Unexpected";
             resp_body = R"({"error_code":"50000","message":"unexpected route"})";
@@ -172,15 +194,22 @@ int main() {
 
     auto entry = dev.resolve("Notes/test.pdf", true);
     assert(entry.id == "doc-1");
+    assert(entry.relpath() == "Notes/test.pdf");
     assert(entry.is_document());
     assert(entry.file_size == 42);
     assert(entry.total_pages == 5);
     assert(entry.current_page == 2);
 
+    assert(!dev.try_resolve("missing.pdf", false).has_value());
+
     auto items = dev.list_folder("root", true);
     assert(items.size() == 1);
     assert(items[0].is_folder());
     assert(items[0].path == "Document/Notes");
+
+    // Cycle-safe walk (root -> f-loop -> root)
+    auto walked = dev.walk("root", false);
+    assert(walked.size() == 2 && walked[0].id == "f-loop" && walked[1].id == "root");
 
     auto bytes = dev.download("doc-1");
     assert(std::string(bytes.begin(), bytes.end()) == "%PDF-1.7-CPP");
@@ -197,20 +226,65 @@ int main() {
     assert(st.capacity == 32000000000LL);
     assert(st.available == 24000000000LL);
 
+    auto fw = dev.firmware_version();
+    assert(fw.version == "2.2.09.11030FP" && fw.model_name == "QUADERNO A4");
+    assert(dev.mac_address() == "aa:bb:cc:dd:ee:ff");
+
+    auto wifi = dev.wifi_state();
+    assert(wifi.ssid == "HomeWiFi" && wifi.state == "connected");
+
+    auto vw = dev.current_viewing();
+    assert(vw.orientation == "portlait" && vw.views.size() == 1 && vw.views[0].current_page == 2);
+
     auto marks = dev.preset_marks();
     assert(marks.size() == 2 && marks[0] == "star" && marks[1] == "asterisk");
 
+    assert(dev.create_folder("root", "Sub") == "f-new");
+    dev.delete_folder("f-new", true);
+    auto shot = dev.screenshot("png");
+    assert(std::string(shot.begin(), shot.end()) == "PNG-CPP");
+
+    // Typed exception hierarchy checks
     bool caught_404 = false;
     try {
         (void)dev.resolve("missing.pdf", false);
-    } catch (const quaderno::Error &e) {
+    } catch (const quaderno::NotFoundError &e) {
         caught_404 = (e.code == QUADERNO_ERR_NOT_FOUND && e.http_status == 404 && e.device_code == "40400");
     }
     assert(caught_404);
 
-    // Move semantics check
+    bool caught_locked = false;
+    try {
+        dev.delete_document("locked-1");
+    } catch (const quaderno::LockedError &e) {
+        caught_locked = (e.code == QUADERNO_ERR_LOCKED && e.http_status == 423);
+    }
+    assert(caught_locked);
+
+    // Free utility helpers
+    assert(quaderno::ipv6_from_serial("850000302014492") == "fe80::00e3:87ff:fe38:c266");
+    assert(quaderno::is_wifi_addr("192.168.1.42"));
+    assert(!quaderno::is_wifi_addr("127.0.0.1"));
+    assert(quaderno::decode_ssid("SG9tZVdpRmk=") == "HomeWiFi");
+    assert(quaderno::safe_local_name("Notes.pdf"));
+    assert(!quaderno::safe_local_name("../evil.pdf"));
+    assert(quaderno::sanitize_terminal("A\x1b[31mB").find('\x1b') == std::string::npos);
+
+    // Move semantics & moved-from safety check
     quaderno::Device moved = std::move(dev);
+    assert(static_cast<bool>(moved));
+    assert(!static_cast<bool>(dev));
+    assert(dev.raw() == nullptr);
+    assert(dev.addr().empty());
     moved.ping();
+
+    bool caught_moved_from = false;
+    try {
+        dev.ping();
+    } catch (const quaderno::Error &e) {
+        caught_moved_from = (e.code == QUADERNO_ERR_INVALID_ARG);
+    }
+    assert(caught_moved_from);
 
     std::cout << "test_cpp_wrapper: ALL PASSED\n";
     return 0;

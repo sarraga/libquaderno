@@ -1,0 +1,9 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(OpenSSL)
+@QUADERNO_CONFIG_YYJSON_DEP@
+
+include("${CMAKE_CURRENT_LIST_DIR}/libquadernoTargets.cmake")
+
+check_required_components(libquaderno)

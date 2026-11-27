@@ -1,0 +1,17 @@
+# systemd-networkd configuration for Fujitsu QUADERNO USB Ethernet (quaderno*).
+# Brings the interface up with IPv6 link-local only and explicitly rejects
+# DHCPv4 and IPv6 Router Advertisements (preventing rogue USB route/DNS injection).
+#
+# Install:
+#   sudo install -m 0644 99-quaderno.network /etc/systemd/network/99-quaderno.network
+#   sudo networkctl reload
+
+[Match]
+Name=quaderno*
+
+[Network]
+DHCP=no
+LinkLocalAddressing=ipv6
+IPv6AcceptRA=no
+LLMNR=no
+MulticastDNS=no

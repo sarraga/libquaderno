@@ -1,0 +1,24 @@
+# NetworkManager connection profile for Fujitsu QUADERNO USB Ethernet (quaderno*).
+# Optional: prevents NetworkManager from waiting for DHCPv4 (the device has no
+# DHCPv4 server and communicates exclusively over IPv6 link-local on USB).
+#
+# Install:
+#   sudo install -m 0600 quaderno.nmconnection /etc/NetworkManager/system-connections/quaderno.nmconnection
+#   sudo nmcli connection reload
+
+[connection]
+id=QUADERNO
+uuid=ed8eaa73-2871-4799-a858-f09884781a5e
+type=ethernet
+autoconnect=true
+autoconnect-priority=10
+
+[match]
+interface-name=quaderno*
+
+[ipv4]
+method=disabled
+
+[ipv6]
+method=link-local
+addr-gen-mode=eui64

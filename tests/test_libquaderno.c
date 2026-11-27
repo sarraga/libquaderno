@@ -16,6 +16,7 @@
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
 
+#undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -971,6 +972,468 @@ static void test_api_and_auth(const uint8_t *cert_der, size_t cert_len) {
     printf("  [PASS] auth, 401 re-auth, cert pinning, error mapping & all API v2.1 endpoints\n");
 }
 
+/* ==========================================================================
+ * Test 4: Security & protocol hardening regressions (sarraga/quaderno 1.0.0)
+ * ========================================================================== */
+
+static void bad_dh_handler(const mock_req_t *req, void *ud, int *status,
+                           char *extra_hdrs, size_t extra_cap, qbuf_t *resp) {
+    (void)ud; (void)extra_hdrs; (void)extra_cap;
+    if (strcmp(req->path, "/register/cleanup") == 0) { *status = 204; return; }
+    if (strcmp(req->path, "/register/pin") == 0) {
+        uint8_t huge[600];
+        memset(huge, 0x01, sizeof(huge));
+        char *b_yb = q_base64_encode(huge, sizeof(huge));
+        qbuf_append_fmt(resp, "{\"a\":\"MTExMTExMTExMTExMTExMQ==\",\"b\":\"MjIyMjIy\",\"c\":\"%s\"}", b_yb);
+        free(b_yb);
+        return;
+    }
+    *status = 500;
+}
+
+typedef struct {
+    int page_calls;
+    int upload_offset;
+} hardening_mock_t;
+
+static void hardening_api_handler(const mock_req_t *req, void *ud, int *status,
+                                  char *extra_hdrs, size_t extra_cap, qbuf_t *resp) {
+    (void)extra_cap;
+    hardening_mock_t *h = (hardening_mock_t *)ud;
+    if (strncmp(req->path, "/auth/nonce/", 12) == 0) {
+        qbuf_append_str(resp, "{\"nonce\":\"hn-1\"}");
+    } else if (strcmp(req->path, "/auth") == 0) {
+        *status = 204;
+        q_strlcpy(extra_hdrs, "Set-Cookie: Credentials=htok; Path=/\r\n", extra_cap);
+    } else if (strcmp(req->path, "/resolve/entry/Document%2Fbad1.pdf") == 0) {
+        /* Missing entry_id */
+        qbuf_append_str(resp, "{\"entry_name\":\"no-id\"}");
+    } else if (strcmp(req->path, "/resolve/entry/Document%2Fbad2.pdf") == 0) {
+        /* Non-string entry_path */
+        qbuf_append_str(resp, "{\"entry_id\":\"1\",\"entry_path\":12345}");
+    } else if (strncmp(req->path, "/folders/loop/entries?", 22) == 0) {
+        h->page_calls++;
+        assert(h->page_calls <= 3);
+        qbuf_append_str(resp, "{\"count\":\"999999\",\"entry_list\":[{\"entry_id\":\"e1\",\"entry_name\":\"Loop\",\"entry_path\":\"Document/Loop\",\"entry_type\":\"folder\"}]}");
+    } else if (strncmp(req->path, "/documents/up1/file?", 20) == 0) {
+        qbuf_append_fmt(resp, "{\"current_bytes\":\"%d\",\"completed\":\"no\"}", h->upload_offset);
+    } else if (strcmp(req->path, "/system/status/wifi_state") == 0) {
+        /* Base64("HomeWiFi") == "SG9tZVdpRmk=" */
+        qbuf_append_str(resp, "{\"ssid\":\"SG9tZVdpRmk=\",\"security\":\"psk\",\"state\":\"connected\"}");
+    } else if (strcmp(req->path, "/test/403_policy") == 0) {
+        *status = 403;
+        qbuf_append_str(resp, "{\"error_code\":\"40304\",\"message\":\"Rejected because Wi-Fi is off.\"}");
+    } else if (strcmp(req->path, "/test/403_bare") == 0) {
+        *status = 403;
+        qbuf_append_str(resp, "Forbidden");
+    } else {
+        *status = 500;
+    }
+}
+
+static void test_hardening(const uint8_t *cert_der, size_t cert_len) {
+    /* 1. Wi-Fi address filtering (SSRF defense) */
+    const char *bad_ips[] = {
+        "127.0.0.1", "127.1.2.3", "::1", "0.0.0.0", "::",
+        "224.0.0.251", "ff02::fb", "169.254.169.254", "fe80::1",
+        "fe80::1%en0", "240.0.0.1", "not-an-ip", ""
+    };
+    for (size_t i = 0; i < sizeof(bad_ips) / sizeof(bad_ips[0]); ++i) {
+        assert(quaderno_is_wifi_addr(bad_ips[i]) == 0);
+    }
+    const char *good_ips[] = { "192.168.0.99", "10.0.0.5", "fd00::1", "2a02:8084::1" };
+    for (size_t i = 0; i < sizeof(good_ips) / sizeof(good_ips[0]); ++i) {
+        assert(quaderno_is_wifi_addr(good_ips[i]) == 1);
+    }
+
+    /* 2. DNS name compression loop & amplification > 255 bytes */
+    {
+        uint8_t loop_pkt[16];
+        memset(loop_pkt, 0, sizeof(loop_pkt));
+        loop_pkt[12] = 0xC0; loop_pkt[13] = 0x0E;
+        loop_pkt[14] = 0xC0; loop_pkt[15] = 0x0C;
+        char name[260];
+        assert(q_mdns_read_name(loop_pkt, sizeof(loop_pkt), 12, name, sizeof(name), NULL) != 0);
+
+        uint8_t amp[400];
+        memset(amp, 0, sizeof(amp));
+        size_t pos = 12, prev_off = 12;
+        for (int i = 0; i < 5; ++i) {
+            size_t start = pos;
+            amp[pos++] = 60;
+            memset(amp + pos, 'a', 60);
+            pos += 60;
+            if (i == 0) {
+                amp[pos++] = 0;
+            } else {
+                amp[pos++] = (uint8_t)(0xC0 | (prev_off >> 8));
+                amp[pos++] = (uint8_t)(prev_off & 0xFF);
+            }
+            prev_off = start;
+        }
+        assert(q_mdns_read_name(amp, pos, prev_off, name, sizeof(name), NULL) != 0);
+    }
+
+    /* 3. Base64 SSID decoding, safe local names, terminal sanitization */
+    {
+        char buf[128];
+        assert(quaderno_decode_ssid("SG9tZVdpRmk=", buf, sizeof(buf)) == 0 && strcmp(buf, "HomeWiFi") == 0);
+        assert(quaderno_decode_ssid("PlainSSID", buf, sizeof(buf)) == 0 && strcmp(buf, "PlainSSID") == 0);
+        /* Base64("\x1b[31m") = "G1szMW0=" -> control char rejected, kept verbatim */
+        assert(quaderno_decode_ssid("G1szMW0=", buf, sizeof(buf)) == 0 && strcmp(buf, "G1szMW0=") == 0);
+
+        assert(quaderno_safe_local_name("Notes (1).pdf") == 1);
+        assert(quaderno_safe_local_name("") == 0);
+        assert(quaderno_safe_local_name(".") == 0);
+        assert(quaderno_safe_local_name("..") == 0);
+        assert(quaderno_safe_local_name("a/b.pdf") == 0);
+        assert(quaderno_safe_local_name("..\\evil.pdf") == 0);
+
+        const char *dirty = "Evil\x1b]52;c;YQ==\x07\r\xc2\x9b" "31mSSID\tOK\n";
+        assert(quaderno_sanitize_terminal(dirty, buf, sizeof(buf)) == 0);
+        assert(strchr(buf, '\x1b') == NULL && strchr(buf, '\x07') == NULL && strchr(buf, '\r') == NULL);
+        assert(strstr(buf, "\\x9b") != NULL && strstr(buf, "\tOK\n") != NULL);
+    }
+
+    /* 4. Strict X.509 DER validation & corrupt devicecert.bin rejection */
+    {
+        uint8_t *out = NULL; size_t out_len = 0;
+        assert(q_cert_to_der((const uint8_t *)"\x30not-a-valid-certificate", 24, &out, &out_len) != 0);
+        assert(q_cert_to_der((const uint8_t *)"0123456789", 10, &out, &out_len) != 0);
+
+        char tmpl[] = "/tmp/libquaderno_hard_XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        assert(dir != NULL);
+        char *priv = NULL, *pub = NULL;
+        assert(q_crypto_generate_keypair(&priv, &pub) == 0);
+        quaderno_error_t err;
+        assert(q_creds_save(dir, "cid-1", priv, pub, cert_der, cert_len, "123", &err) == QUADERNO_OK);
+
+        /* Corrupt devicecert.bin -> q_creds_load must fail with QUADERNO_ERR_CERT */
+        char cpath[256];
+        snprintf(cpath, sizeof(cpath), "%s/devicecert.bin", dir);
+        assert(q_write_file_secure(cpath, "\x30garbage", 8, 0) == 0);
+        q_creds_t loaded;
+        assert(q_creds_load(dir, &loaded, &err) == QUADERNO_ERR_CERT);
+
+        /* Wi-Fi address cache round-trip + invalid rejection */
+        q_creds_save_wifi_addr(dir, "127.0.0.1");
+        char wbuf[64];
+        assert(q_creds_load_wifi_addr(dir, wbuf, sizeof(wbuf)) != 0);
+        q_creds_save_wifi_addr(dir, "192.168.1.50");
+        assert(q_creds_load_wifi_addr(dir, wbuf, sizeof(wbuf)) == 0 && strcmp(wbuf, "192.168.1.50") == 0);
+        q_creds_clear_wifi_addr(dir);
+        assert(q_creds_load_wifi_addr(dir, wbuf, sizeof(wbuf)) != 0);
+
+        const char *files[] = { "deviceid.dat", "privatekey.dat", "publickey.dat", "devicecert.bin", "serial.dat", "wifi_addr.dat" };
+        for (size_t i = 0; i < 6; ++i) {
+            snprintf(cpath, sizeof(cpath), "%s/%s", dir, files[i]);
+            unlink(cpath);
+        }
+        rmdir(dir);
+        free(priv); free(pub);
+    }
+
+    /* 5. Oversized DH yb rejected during pairing */
+    {
+        mock_transport_t *mt = mock_transport_new(bad_dh_handler, NULL, cert_der, cert_len);
+        char *cid = NULL, *priv = NULL;
+        quaderno_error_t err;
+        quaderno_err_t rc = quaderno_register("127.0.0.1", test_pin_cb, (void *)"12345678",
+                                              &mt->vtable, &cid, &priv, NULL, NULL, NULL, &err);
+        assert(rc == QUADERNO_ERR_PAIRING);
+        mock_destroy(mt);
+    }
+
+    /* 6. Malformed Entry, infinite pagination loop, stalled/negative upload, Base64 SSID */
+    {
+        char *priv = NULL, *pub = NULL;
+        assert(q_crypto_generate_keypair(&priv, &pub) == 0);
+        free(pub);
+        hardening_mock_t hm = { 0, 0 };
+        mock_transport_t *mt = mock_transport_new(hardening_api_handler, &hm, cert_der, cert_len);
+        quaderno_options_t opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.addr = "127.0.0.1";
+        opts.conn_mode = QUADERNO_CONN_DIRECT;
+        opts.client_id = "cid-h";
+        opts.private_key_pem = priv;
+        opts.pinned_cert_der = cert_der;
+        opts.pinned_cert_len = cert_len;
+        opts.transport = &mt->vtable;
+        quaderno_error_t err;
+        quaderno_t *dev = quaderno_connect(&opts, &err);
+        assert(dev != NULL);
+
+        quaderno_entry_t e;
+        assert(quaderno_resolve(dev, "bad1.pdf", 0, &e) == QUADERNO_ERR_PROTOCOL);
+        assert(quaderno_resolve(dev, "bad2.pdf", 0, &e) == QUADERNO_ERR_PROTOCOL);
+
+        quaderno_entry_list_t list;
+        assert(quaderno_list_folder(dev, "loop", 0, NULL, NULL, &list) == QUADERNO_OK);
+        assert(list.count == 1 && hm.page_calls == 2);
+        quaderno_entry_list_free(&list);
+
+        /* Base64 SSID decoded automatically in quaderno_wifi_state */
+        quaderno_wifi_ap_t ap;
+        assert(quaderno_wifi_state(dev, &ap) == QUADERNO_OK && strcmp(ap.ssid, "HomeWiFi") == 0);
+
+        /* HTTP 403 with firmware policy error_code (e.g. 40304 Wi-Fi off) -> ERR_HTTP; bare 403 -> ERR_AUTH */
+        assert(quaderno_request_json(dev, "GET", "/test/403_policy", NULL, NULL) == QUADERNO_ERR_HTTP);
+        assert(quaderno_last_error(dev)->http_status == 403
+               && strcmp(quaderno_last_error(dev)->device_code, "40304") == 0);
+        assert(quaderno_request_json(dev, "GET", "/test/403_bare", NULL, NULL) == QUADERNO_ERR_AUTH);
+        assert(quaderno_last_error(dev)->http_status == 403);
+
+        /* Stalled and negative upload offsets */
+        char fpath[] = "/tmp/libquaderno_uphard_XXXXXX";
+        int fd = mkstemp(fpath);
+        assert(fd >= 0);
+        assert(write(fd, "%PDF-1.4\nhello", 14) == 14);
+        close(fd);
+        hm.upload_offset = 0;
+        assert(quaderno_replace_file(dev, "up1", fpath, NULL, NULL, NULL) == QUADERNO_ERR_HTTP);
+        hm.upload_offset = -5;
+        assert(quaderno_replace_file(dev, "up1", fpath, NULL, NULL, NULL) == QUADERNO_ERR_PROTOCOL);
+        unlink(fpath);
+
+        quaderno_free(dev);
+        free(priv);
+    }
+
+    printf("  [PASS] security & protocol hardening (SSRF, DNS, SSID, cert, bounds, loops)\n");
+}
+
+/* ==========================================================================
+ * Test 5: Audit regressions (transport leak/ownership, HTTP overflow/CRLF,
+ *         partial-ack upload rewind, directory permission tightening)
+ * ========================================================================== */
+
+typedef struct raw_http_mock {
+    quaderno_transport_t vtable;
+    const char          *raw_resp;
+    size_t               off;
+    int                 *destroy_count;
+} raw_http_mock_t;
+
+static int raw_connect(void *ctx, const char *host, uint16_t port, int use_tls,
+                       const uint8_t *pinned_der, size_t pinned_len, int timeout_ms) {
+    (void)ctx; (void)host; (void)port; (void)use_tls; (void)pinned_der; (void)pinned_len; (void)timeout_ms;
+    return 0;
+}
+
+static quaderno_ssize_t raw_send(void *ctx, const void *buf, size_t len) {
+    raw_http_mock_t *m = (raw_http_mock_t *)ctx;
+    (void)buf;
+    m->off = 0;
+    return (quaderno_ssize_t)len;
+}
+
+static quaderno_ssize_t raw_recv(void *ctx, void *buf, size_t len) {
+    raw_http_mock_t *m = (raw_http_mock_t *)ctx;
+    size_t rlen = m->raw_resp ? strlen(m->raw_resp) : 0;
+    if (m->off >= rlen) return 0;
+    size_t avail = rlen - m->off;
+    size_t n = avail < len ? avail : len;
+    memcpy(buf, m->raw_resp + m->off, n);
+    m->off += n;
+    return (quaderno_ssize_t)n;
+}
+
+static void raw_close(void *ctx) { (void)ctx; }
+
+static void raw_destroy(void *ctx) {
+    raw_http_mock_t *m = (raw_http_mock_t *)ctx;
+    if (m->destroy_count) (*m->destroy_count)++;
+    free(m);
+}
+
+static raw_http_mock_t *raw_mock_new(const char *raw_resp, int *destroy_count) {
+    raw_http_mock_t *m = calloc(1, sizeof(*m));
+    assert(m != NULL);
+    m->raw_resp = raw_resp;
+    m->destroy_count = destroy_count;
+    m->vtable.ctx = m;
+    m->vtable.connect = raw_connect;
+    m->vtable.send = raw_send;
+    m->vtable.recv = raw_recv;
+    m->vtable.close = raw_close;
+    m->vtable.destroy = raw_destroy;
+    return m;
+}
+
+typedef struct partial_upload_state {
+    int calls;
+} partial_upload_state_t;
+
+static void partial_upload_handler(const mock_req_t *req, void *ud, int *status,
+                                   char *extra_hdrs, size_t extra_cap, qbuf_t *resp) {
+    partial_upload_state_t *ps = (partial_upload_state_t *)ud;
+    if (strncmp(req->path, "/auth/nonce/", 12) == 0) {
+        qbuf_append_str(resp, "{\"nonce\":\"pn-1\"}");
+    } else if (strcmp(req->path, "/auth") == 0) {
+        *status = 204;
+        q_strlcpy(extra_hdrs, "Set-Cookie: Credentials=ptok; Path=/\r\n", extra_cap);
+    } else if (strncmp(req->path, "/documents/rewind1/file?", 24) == 0) {
+        ps->calls++;
+        if (ps->calls == 1) {
+            assert(strstr(req->path, "offset_bytes=0&total_bytes=10") != NULL);
+            assert(strstr(req->body, "0123456789") != NULL);
+            qbuf_append_str(resp, "{\"completed\":\"no\",\"current_bytes\":\"4\",\"received_bytes\":\"4\"}");
+        } else if (ps->calls == 2) {
+            assert(strstr(req->path, "offset_bytes=4&total_bytes=10") != NULL);
+            assert(strstr(req->body, "456789") != NULL);
+            assert(strstr(req->body, "0123") == NULL);
+            qbuf_append_str(resp, "{\"completed\":\"yes\",\"current_bytes\":\"10\",\"received_bytes\":\"6\",\"file_revision\":\"rev-seek\"}");
+        } else {
+            *status = 500;
+        }
+    } else {
+        *status = 500;
+    }
+}
+
+static quaderno_ssize_t dummy_read_cb(void *buf, size_t len, void *ud) {
+    (void)buf; (void)len; (void)ud;
+    return 0;
+}
+
+static void test_audit_regressions(const uint8_t *cert_der, size_t cert_len) {
+    /* 1. Real OpenSSL transport create + destroy must not leak vtable */
+    {
+        quaderno_transport_t *ot = quaderno_transport_openssl_new();
+        assert(ot != NULL);
+        ot->close(ot->ctx);
+        ot->destroy(ot->ctx);
+
+        quaderno_options_t opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.addr = "127.0.0.1";
+        opts.conn_mode = QUADERNO_CONN_DIRECT;
+        quaderno_error_t err;
+        quaderno_t *dev = quaderno_new(&opts, &err);
+        assert(dev != NULL);
+        quaderno_free(dev);
+    }
+
+    /* 2. Custom opts->transport must be destroyed on early quaderno_new() failure */
+    {
+        char tmpl[] = "/tmp/libquaderno_own_XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        assert(dir != NULL);
+        assert(chmod(dir, 0755) == 0);
+
+        char *priv = NULL, *pub = NULL;
+        assert(q_crypto_generate_keypair(&priv, &pub) == 0);
+        quaderno_error_t err;
+        assert(q_creds_save(dir, "cid-own", priv, pub, cert_der, cert_len, "999", &err) == QUADERNO_OK);
+
+        /* Also verify existing 0755 creds dir was tightened to 0700 */
+        struct stat st;
+        assert(stat(dir, &st) == 0 && (st.st_mode & 0777) == 0700);
+
+        /* Corrupt devicecert.bin to force early QUADERNO_ERR_CERT in quaderno_new() */
+        char p[256];
+        snprintf(p, sizeof(p), "%s/devicecert.bin", dir);
+        assert(q_write_file_secure(p, "\x30" "badcert", 8, 0) == 0);
+
+        int destroyed = 0;
+        raw_http_mock_t *rm = raw_mock_new("", &destroyed);
+        quaderno_options_t opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.addr = "127.0.0.1";
+        opts.config_dir = dir;
+        opts.transport = &rm->vtable;
+        assert(quaderno_new(&opts, &err) == NULL);
+        assert(err.code == QUADERNO_ERR_CERT);
+        assert(destroyed == 1);
+
+        const char *files[] = { "deviceid.dat", "privatekey.dat", "publickey.dat", "devicecert.bin", "serial.dat" };
+        for (size_t i = 0; i < 5; ++i) {
+            snprintf(p, sizeof(p), "%s/%s", dir, files[i]);
+            unlink(p);
+        }
+        rmdir(dir);
+        free(priv); free(pub);
+    }
+
+    /* 3. HTTP chunked overflow, garbage Content-Length, and CRLF header injection */
+    {
+        const char *bad_responses[] = {
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFF\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 12abc\r\n\r\nhello",
+            "HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\n"
+        };
+        for (size_t i = 0; i < 3; ++i) {
+            raw_http_mock_t *rm = raw_mock_new(bad_responses[i], NULL);
+            quaderno_options_t opts;
+            memset(&opts, 0, sizeof(opts));
+            opts.addr = "127.0.0.1";
+            opts.conn_mode = QUADERNO_CONN_DIRECT;
+            opts.transport = &rm->vtable;
+            quaderno_error_t err;
+            quaderno_t *dev = quaderno_new(&opts, &err);
+            assert(dev != NULL);
+            char *out = NULL;
+            quaderno_err_t rc = quaderno_request_json(dev, "GET", "/ping", NULL, &out);
+            assert(rc == QUADERNO_ERR_PROTOCOL);
+            assert(out == NULL);
+            quaderno_free(dev);
+        }
+
+        raw_http_mock_t *rm = raw_mock_new("HTTP/1.1 204 No Content\r\n\r\n", NULL);
+        quaderno_options_t opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.addr = "127.0.0.1";
+        opts.conn_mode = QUADERNO_CONN_DIRECT;
+        opts.transport = &rm->vtable;
+        quaderno_error_t err;
+        quaderno_t *dev = quaderno_new(&opts, &err);
+        assert(dev != NULL);
+        char *out = NULL;
+        assert(quaderno_request_json(dev, "GET", "/ping HTTP/1.1\r\nX-Injected: 1", NULL, &out) == QUADERNO_ERR_INVALID_ARG);
+        assert(quaderno_request_json(dev, "GET\r\n", "/ping", NULL, &out) == QUADERNO_ERR_INVALID_ARG);
+        assert(quaderno_upload_stream(dev, "root", "x.pdf", NULL, -1, dummy_read_cb, NULL, NULL, 0) == QUADERNO_ERR_INVALID_ARG);
+        quaderno_free(dev);
+    }
+
+    /* 4. Partial-ack chunked upload rewinds FILE * to current_bytes */
+    {
+        char *priv = NULL, *pub = NULL;
+        assert(q_crypto_generate_keypair(&priv, &pub) == 0);
+        free(pub);
+        partial_upload_state_t ps = { 0 };
+        mock_transport_t *mt = mock_transport_new(partial_upload_handler, &ps, cert_der, cert_len);
+        quaderno_options_t opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.addr = "127.0.0.1";
+        opts.conn_mode = QUADERNO_CONN_DIRECT;
+        opts.client_id = "cid-seek";
+        opts.private_key_pem = priv;
+        opts.pinned_cert_der = cert_der;
+        opts.pinned_cert_len = cert_len;
+        opts.transport = &mt->vtable;
+        quaderno_error_t err;
+        quaderno_t *dev = quaderno_connect(&opts, &err);
+        assert(dev != NULL);
+
+        char fpath[] = "/tmp/libquaderno_seek_XXXXXX";
+        int fd = mkstemp(fpath);
+        assert(fd >= 0);
+        assert(write(fd, "0123456789", 10) == 10);
+        close(fd);
+
+        quaderno_upload_result_t ures;
+        assert(quaderno_replace_file(dev, "rewind1", fpath, NULL, NULL, &ures) == QUADERNO_OK);
+        assert(ps.calls == 2 && ures.completed == 1 && strcmp(ures.file_revision, "rev-seek") == 0);
+        unlink(fpath);
+        quaderno_free(dev);
+        free(priv);
+    }
+
+    printf("  [PASS] audit regressions (transport lifecycle, HTTP overflow/CRLF, upload rewind, 0700)\n");
+}
+
 int main(void) {
     printf("Running libquaderno C11 test suite...\n");
     uint8_t *cert_der = NULL;
@@ -980,6 +1443,8 @@ int main(void) {
     test_ipv6_and_utils();
     test_pairing_and_credentials(cert_der, cert_len);
     test_api_and_auth(cert_der, cert_len);
+    test_hardening(cert_der, cert_len);
+    test_audit_regressions(cert_der, cert_len);
 
     free(cert_der);
     printf("test_libquaderno: ALL PASSED\n");

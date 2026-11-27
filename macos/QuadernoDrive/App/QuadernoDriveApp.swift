@@ -46,11 +46,17 @@ final class QuadernoHostController: ObservableObject {
 
     func pollDeviceOnce() async {
         // Run USB discovery (IOKit + CDC-ECM switch) off the main actor; fallback to mDNS.
+        let certURL = QuadernoDriveConfig.credentialsDirectory.appendingPathComponent("devicecert.bin")
+        let pinnedCert = try? Data(contentsOf: certURL)
         let discovered: String? = await Task.detached(priority: .utility) {
             if let usb = try? QuadernoSession.discoverAddress(mode: .usb, timeoutMs: 4_000) {
                 return usb
             }
-            return try? QuadernoSession.discoverAddress(mode: .mdns, timeoutMs: 2_500)
+            return try? QuadernoSession.discoverAddress(
+                mode: .mdns,
+                timeoutMs: 2_500,
+                pinnedCertDer: pinnedCert
+            )
         }.value
 
         guard let addr = discovered else {
@@ -127,48 +133,47 @@ final class QuadernoHostController: ObservableObject {
         isPairing = true
         lastError = nil
         let credsPath = QuadernoDriveConfig.credentialsDirectory.path
+        let lastAddr = QuadernoDriveConfig.lastDeviceAddress
 
-        Task.detached { [weak self] in
+        Task {
             do {
-                try QuadernoSession.pair(
-                    addr: QuadernoDriveConfig.lastDeviceAddress,
-                    mode: .auto,
-                    configDir: credsPath,
-                    force: true
-                ) {
-                    var enteredPin: String?
-                    let sem = DispatchSemaphore(value: 0)
-                    DispatchQueue.main.async {
-                        let alert = NSAlert()
-                        alert.messageText = "Pair with QUADERNO"
-                        alert.informativeText = "Enter the 8-digit PIN shown on your QUADERNO screen:"
-                        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
-                        field.placeholderString = "12345678"
-                        alert.accessoryView = field
-                        alert.addButton(withTitle: "Pair")
-                        alert.addButton(withTitle: "Cancel")
-                        NSApp.activate(ignoringOtherApps: true)
-                        if alert.runModal() == .alertFirstButtonReturn {
-                            enteredPin = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                try await Task.detached {
+                    try QuadernoSession.pair(
+                        addr: lastAddr,
+                        mode: .auto,
+                        configDir: credsPath,
+                        force: true
+                    ) {
+                        var enteredPin: String?
+                        let sem = DispatchSemaphore(value: 0)
+                        DispatchQueue.main.async {
+                            let alert = NSAlert()
+                            alert.messageText = "Pair with QUADERNO"
+                            alert.informativeText = "Enter the 8-digit PIN shown on your QUADERNO screen:"
+                            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+                            field.placeholderString = "12345678"
+                            alert.accessoryView = field
+                            alert.addButton(withTitle: "Pair")
+                            alert.addButton(withTitle: "Cancel")
+                            NSApp.activate(ignoringOtherApps: true)
+                            if alert.runModal() == .alertFirstButtonReturn {
+                                enteredPin = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
+                            sem.signal()
                         }
-                        sem.signal()
+                        sem.wait()
+                        return enteredPin
                     }
-                    sem.wait()
-                    return enteredPin
-                }
+                }.value
 
-                await MainActor.run {
-                    self?.isPairing = false
-                    self?.isPaired = true
-                    self?.lastError = nil
-                    self?.registerDomainIfNeeded()
-                    self?.signalFinderRefresh()
-                }
+                isPairing = false
+                isPaired = true
+                lastError = nil
+                registerDomainIfNeeded()
+                signalFinderRefresh()
             } catch {
-                await MainActor.run {
-                    self?.isPairing = false
-                    self?.lastError = error.localizedDescription
-                }
+                isPairing = false
+                lastError = error.localizedDescription
             }
         }
     }

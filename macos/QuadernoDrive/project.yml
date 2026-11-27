@@ -33,13 +33,11 @@ targets:
           - Info.plist
           - "*.entitlements"
       - path: Shared
-    info:
-      path: App/Info.plist
-    entitlements:
-      path: App/QuadernoDrive.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: net.santablanca.quaderno.drive
+        INFOPLIST_FILE: App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/QuadernoDrive.entitlements
     dependencies:
       - package: libquaderno
         product: CQuaderno
@@ -56,13 +54,11 @@ targets:
           - Info.plist
           - "*.entitlements"
       - path: Shared
-    info:
-      path: Extension/Info.plist
-    entitlements:
-      path: Extension/QuadernoFileProvider.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: net.santablanca.quaderno.drive.fileprovider
+        INFOPLIST_FILE: Extension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Extension/QuadernoFileProvider.entitlements
     dependencies:
       - package: libquaderno
         product: CQuaderno

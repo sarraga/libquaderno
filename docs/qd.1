@@ -1,0 +1,227 @@
+.TH QD 1 "2026-11-27" "libquaderno 1.0.0" "User Commands"
+.SH NAME
+qd \- command-line client for Fujitsu QUADERNO (Sony DPT) e-paper tablets
+.SH SYNOPSIS
+.B qd
+[\fIGLOBAL OPTIONS\fR]
+.I command
+[\fIARGS\fR...]
+.SH DESCRIPTION
+.B qd
+is the native C++17 command-line client shipped with
+.BR libquaderno .
+It talks directly to Fujitsu QUADERNO Gen 2/3 and Sony DPT devices over USB
+(CDC-ECM/RNDIS IPv6 link-local) or Wi-Fi (cached IP and mDNS) using the
+QUADERNO Web API v2.1 with TLS certificate pinning and RSA challenge-response
+authentication.
+.PP
+Remote paths may omit the leading
+.I Document/
+prefix (for example,
+.I Notes/report.pdf
+and
+.I Document/Notes/report.pdf
+refer to the same document).
+.SH GLOBAL OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Show command help and exit.
+.TP
+.B \-\-version
+Print version information and exit.
+.TP
+.BI \-\-addr " HOST"
+Connect directly to the given IPv4/IPv6 address or hostname, skipping discovery.
+.TP
+.B \-\-usb
+Discover and connect over USB only.
+.TP
+.B \-\-wifi
+Discover and connect over Wi-Fi only (cached IP and mDNS).
+.TP
+.BI \-\-config " DIR"
+Override the credentials directory (default:
+.BR $QUADERNO_CONFIG ,
+.IR $XDG_CONFIG_HOME/quaderno ,
+or
+.IR ~/.config/quaderno ).
+.TP
+.BR \-v ", " \-\-verbose
+Print connection and error diagnostics to stderr.
+.SH COMMANDS
+.SS File and folder operations
+.TP
+.BR ls " [" \-l "] [" \-R "] [" \-E "] [" \fIPATH\fR ]
+List entries in a folder (defaults to the document root).
+Use
+.B \-l
+for size, date, and page counts;
+.B \-R
+for recursive listing;
+.B \-E
+to interpret patterns as regular expressions.
+.TP
+.BR get " [" \-r "] [" \-E "] [" \-o " \fIDEST\fR] " \fIPATH\fR...
+Download one or more documents (or folders with
+.BR \-r ).
+.TP
+.BR put " [" \-r "] [" \-d " \fIDEST\fR] " \fIFILE\fR...
+Upload local PDF files (or directory trees with
+.BR \-r )
+to the device.
+.TP
+.BR mkdir " [" \-p "] " \fIPATH\fR...
+Create remote folders (creating missing parents with
+.BR \-p ).
+.TP
+.BR mv " [" \-E "] " \fISRC\fR... " " \fIDEST\fR
+Move or rename documents or folders on the device.
+.TP
+.BR cp " [" \-E "] " \fISRC\fR... " " \fIDEST\fR
+Copy documents on the device.
+.TP
+.BR rm " [" \-r "] [" \-y "] [" \-E "] " \fIPATH\fR...
+Delete documents or folders (recursively with
+.BR \-r ;
+skip confirmation on pattern matches with
+.BR \-y ).
+.TP
+.BR replace " [" \-\-revision " \fIREV\fR] " \fILOCAL_PDF\fR " " \fIREMOTE_DOC\fR
+Overwrite an existing document's PDF contents in place.
+.TP
+.BR sync " [" \-\-delete "] [" \-n "] [" \-\-force "] " \fILOCAL_DIR\fR " [" \fIREMOTE_DIR\fR ]
+Mirror a device folder to a local directory using a local sync state database.
+.TP
+.BR search " [" \-t " meta|body|mark] [" \-f " \fIFOLDER\fR] [" \-\-notes "|" \-\-docs "] [" \-\-sort " \fIFIELD\fR] [" \-\-desc "] [" \-\-mark " all|hand|highlight] [" \-l "] " \fIKEYWORD\fR
+Search documents by metadata, full text, or annotation marks.
+.TP
+.BR annotations " [" \-o " \fIFILE\fR] " \fIDOC\fR " " \fIPAGE\fR
+Download raw annotation overlay bytes for a 1-based page number.
+.SS Viewer and templates
+.TP
+.BR open " [" \-p " \fIPAGE\fR] [" \-E "] " \fIDOC\fR
+Open a document on the QUADERNO screen (optionally jumping to
+.IR PAGE ).
+.TP
+.B viewing
+Print the currently displayed document(s) and page numbers.
+.TP
+.B marks
+List available preset annotation marks.
+.TP
+.BR templates " " \fIls|add|rename|rm\fR " [" \fIARGS\fR... ]
+List, upload, rename, or delete note templates.
+.SS Device management
+.TP
+.BR pair " [" \-\-force "] [" \-\-pin\-file " \fIFILE\fR]"
+Pair with the device using the 8-digit PIN shown on its screen and store
+credentials (client ID, RSA private key, pinned device certificate).
+.TP
+.BR info " [" \-\-json ]
+Show model, serial number, firmware version, storage, and battery status.
+.TP
+.B ping
+Verify authenticated connectivity to the device.
+.TP
+.B addr
+Discover and print the device's connectable address.
+.TP
+.B time
+Synchronize the device clock to the local system UTC time.
+.TP
+.BR screenshot " [" \-\-format " png|jpeg] [" \fIOUTPUT\fR ]
+Capture the device screen to a PNG or JPEG file.
+.TP
+.BR config " [" \-\-all "] [" \fIKEY\fR " [" \fIVALUE\fR ]]
+Inspect or modify device settings.
+.TP
+.BR wifi " " \fIstatus|on|off|scan|ls|add|rm\fR " [" \fIARGS\fR... ]
+Inspect or configure device Wi-Fi settings and saved access points.
+.TP
+.BR power " " \fIsleep|wake|reboot|shutdown\fR
+Control device power state.
+.TP
+.BR pen\-buttons " " \fIls|set\fR " [" \fIARGS\fR... ]
+Inspect or assign stylus side/tail button actions.
+.TP
+.BR certs " " \fIls|add\-ca|add\-client|clear\fR " [" \fIARGS\fR... ]
+Manage installed CA and client certificates.
+.TP
+.BR firmware " " \fIprecheck|upload|update\fR " [" \fIARGS\fR... ]
+Precheck, upload, or trigger installation of a firmware package.
+.TP
+.BR pastlog " [" \fIOUTPUT\fR ]
+Download the device diagnostic pastlog archive.
+.SH ENVIRONMENT
+.TP
+.B QUADERNO_CONFIG
+Overrides the credentials directory (takes precedence over
+.BR XDG_CONFIG_HOME ).
+.TP
+.B XDG_CONFIG_HOME
+Used to locate
+.I $XDG_CONFIG_HOME/quaderno
+on POSIX systems when
+.B QUADERNO_CONFIG
+is unset.
+.SH FILES
+.TP
+.I ~/.config/quaderno/deviceid.dat
+Paired client UUID.
+.TP
+.I ~/.config/quaderno/privatekey.dat
+RSA-2048 private key in PEM format (mode 0600).
+.TP
+.I ~/.config/quaderno/devicecert.bin
+Pinned X.509 device certificate in DER format.
+.TP
+.I ~/.config/quaderno/wifi_addr.dat
+Cached last-known Wi-Fi IP address
+(written only after pinned TLS authentication).
+.SH EXIT STATUS
+.TP
+.B 0
+Command completed successfully.
+.TP
+.B 1
+An error occurred (device unreachable, authentication failed, invalid arguments,
+or remote API error).
+.SH EXAMPLES
+Pair a newly connected USB device:
+.PP
+.RS
+.nf
+qd --usb pair
+.fi
+.RE
+.PP
+List documents in the root folder with sizes and page counts:
+.PP
+.RS
+.nf
+qd ls -l
+.fi
+.RE
+.PP
+Upload a PDF into a subfolder and open it to page 3:
+.PP
+.RS
+.nf
+qd put -d Reading paper.pdf
+qd open -p 3 Reading/paper.pdf
+.fi
+.RE
+.PP
+Mirror a device folder locally without modifying anything first:
+.PP
+.RS
+.nf
+qd sync --dry-run ~/quaderno-backup Notes
+.fi
+.RE
+.SH SEE ALSO
+.BR libquaderno
+developer documentation:
+.I docs/developer-guide.md
+and
+.IR docs/api-reference.md .

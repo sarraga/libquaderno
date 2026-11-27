@@ -97,26 +97,6 @@ static int find_rndis_serial(const char *serial_hint, char *serial_out, size_t s
     return found;
 }
 
-static int probe_https_win(const char *addr) {
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(addr, "8443", &hints, &res) != 0 || !res) return 0;
-    int ok = 0;
-    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
-        SOCKET fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd == INVALID_SOCKET) continue;
-        DWORD tv = 1500;
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
-        if (connect(fd, ai->ai_addr, (int)ai->ai_addrlen) == 0) ok = 1;
-        closesocket(fd);
-        if (ok) break;
-    }
-    freeaddrinfo(res);
-    return ok;
-}
-
 static int find_rndis_addr(const char *ip, char *addr_out, size_t addr_cap) {
     ULONG sz = 32768;
     PIP_ADAPTER_ADDRESSES addrs = (PIP_ADAPTER_ADDRESSES)malloc(sz);
@@ -139,7 +119,7 @@ static int find_rndis_addr(const char *ip, char *addr_out, size_t addr_cap) {
         if (a->OperStatus != IfOperStatusUp) continue;
         char scoped[128];
         snprintf(scoped, sizeof(scoped), "%s%%%lu", ip, (unsigned long)a->Ipv6IfIndex);
-        if (probe_https_win(scoped)) {
+        if (q_probe_tcp(scoped, QUADERNO_HTTPS_PORT, 1500)) {
             q_strlcpy(addr_out, scoped, addr_cap);
             found = 0;
             break;
@@ -158,31 +138,39 @@ static int usb_win32_discover(void *ctx, const char *serial_hint,
 
     char com[32] = { 0 }, serial[64] = { 0 };
     if (serial_hint) q_strlcpy(serial, serial_hint, sizeof(serial));
+    int switched = 0;
     if (find_serial_com_port(serial_hint, com, sizeof(com), serial, sizeof(serial)) == 0) {
         switch_com_rndis(com);
+        switched = 1;
     } else if (!serial[0]) {
         find_rndis_serial(serial_hint, serial, sizeof(serial));
     }
     if (!serial[0]) {
         q_strlcpy(err_out, "no QUADERNO found on USB (VID 04C5, PID 1656/1657)", err_cap);
-        return -1;
+        return QUADERNO_ERR_DEVICE_NOT_FOUND;
     }
     char ip[64];
     if (quaderno_ipv6_from_serial(serial, ip, sizeof(ip)) != 0) {
         q_strlcpy(err_out, "QUADERNO serial is not numeric", err_cap);
-        return -1;
+        return QUADERNO_ERR_DEVICE_NOT_FOUND;
     }
 
-    int elapsed = 0, budget = timeout_ms > 0 ? timeout_ms : 15000;
-    while (elapsed < budget) {
+    int budget = switched
+        ? (timeout_ms > 0 ? timeout_ms : 15000)
+        : ((timeout_ms > 0 && timeout_ms < 3000) ? timeout_ms : 3000);
+    int64_t deadline = q_now_ms() + budget;
+    int64_t next_switch = q_now_ms() + 3000;
+    while (q_now_ms() < deadline) {
         if (find_rndis_addr(ip, addr_out, addr_cap) == 0) return 0;
-        if (elapsed % 3000 == 0 && find_serial_com_port(serial, com, sizeof(com), serial, sizeof(serial)) == 0)
+        if (q_now_ms() >= next_switch
+            && find_serial_com_port(serial, com, sizeof(com), serial, sizeof(serial)) == 0) {
             switch_com_rndis(com);
+            next_switch = q_now_ms() + 3000;
+        }
         q_sleep_ms(500);
-        elapsed += 500;
     }
     q_strlcpy(err_out, "QUADERNO did not answer over RNDIS on port 8443", err_cap);
-    return -1;
+    return QUADERNO_ERR_UNREACHABLE;
 }
 
 static void usb_win32_destroy(void *ctx) { free(ctx); }

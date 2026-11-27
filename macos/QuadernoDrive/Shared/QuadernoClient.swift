@@ -28,6 +28,9 @@ public enum QuadernoErrorCode: Int32, Sendable {
     case storageFull = -12
     case protocolError = -13
     case crypto = -14
+    case notPaired = -15
+    case serialMode = -16
+    case deviceNotFound = -17
 }
 
 public struct QuadernoError: Error, LocalizedError, Sendable {
@@ -91,21 +94,25 @@ public struct QuadernoEntry: Sendable, Hashable {
         return fmt.date(from: value)
     }
 
+    private static func copyCString(_ ptr: UnsafePointer<CChar>?) -> String {
+        ptr.map { String(cString: $0) } ?? ""
+    }
+
     init(_ c: quaderno_entry_t) {
-        self.id = c.id.map(String.init(cString:)) ?? ""
-        self.name = c.name.map(String.init(cString:)) ?? ""
-        self.path = c.path.map(String.init(cString:)) ?? ""
-        self.type = c.type.map(String.init(cString:)) ?? ""
-        self.parentId = c.parent_id.map(String.init(cString:)) ?? ""
-        self.extId = c.ext_id.map(String.init(cString:)) ?? ""
-        self.title = c.title.map(String.init(cString:)) ?? ""
-        self.author = c.author.map(String.init(cString:)) ?? ""
-        self.documentType = c.document_type.map(String.init(cString:)) ?? ""
-        self.revision = c.revision.map(String.init(cString:)) ?? ""
-        self.fileHash = c.file_hash.map(String.init(cString:)) ?? ""
-        self.createdDate = c.created_date.map(String.init(cString:)) ?? ""
-        self.modifiedDate = c.modified_date.map(String.init(cString:)) ?? ""
-        self.readingDate = c.reading_date.map(String.init(cString:)) ?? ""
+        self.id = Self.copyCString(c.id)
+        self.name = Self.copyCString(c.name)
+        self.path = Self.copyCString(c.path)
+        self.type = Self.copyCString(c.type)
+        self.parentId = Self.copyCString(c.parent_id)
+        self.extId = Self.copyCString(c.ext_id)
+        self.title = Self.copyCString(c.title)
+        self.author = Self.copyCString(c.author)
+        self.documentType = Self.copyCString(c.document_type)
+        self.revision = Self.copyCString(c.revision)
+        self.fileHash = Self.copyCString(c.file_hash)
+        self.createdDate = Self.copyCString(c.created_date)
+        self.modifiedDate = Self.copyCString(c.modified_date)
+        self.readingDate = Self.copyCString(c.reading_date)
         self.fileSize = c.file_size
         self.totalPages = Int(c.total_pages)
         self.currentPage = Int(c.current_page)
@@ -241,7 +248,6 @@ public actor QuadernoSession {
         }
 
         let box = DownloadBox(fh: fh, onProgress: onProgress)
-        let ud = Unmanaged.passUnretained(box).toOpaque()
         let cb: quaderno_write_cb = { data, len, ctx in
             guard let data, let ctx else { return 0 }
             let box = Unmanaged<DownloadBox>.fromOpaque(ctx).takeUnretainedValue()
@@ -257,7 +263,10 @@ public actor QuadernoSession {
         }
 
         var total: Int64 = 0
-        let rc = docId.withCString { quaderno_download(h, $0, -1, -1, cb, ud, &total) }
+        let rc = withExtendedLifetime(box) {
+            let ud = Unmanaged.passUnretained(box).toOpaque()
+            return docId.withCString { quaderno_download(h, $0, -1, -1, cb, ud, &total) }
+        }
         if let writeError = box.writeError { throw writeError }
         try check(rc, handle: h)
     }
@@ -363,15 +372,35 @@ public actor QuadernoSession {
     public static func discoverAddress(
         mode: QuadernoConnMode = .auto,
         serialHint: String? = nil,
-        timeoutMs: Int32 = 10_000
+        timeoutMs: Int32 = 10_000,
+        cachedWifiAddr: String? = nil,
+        pinnedCertDer: Data? = nil
     ) throws -> String {
         var addrBuf = [CChar](repeating: 0, count: 256)
         var errBuf = [CChar](repeating: 0, count: 256)
-        let rc = withOptionalCString(serialHint) { cSer in
-            quaderno_discover_addr(mode.cValue, cSer, &addrBuf, addrBuf.count, timeoutMs, &errBuf, errBuf.count)
+        let rc: Int32 = withOptionalCStrings(serialHint, cachedWifiAddr, nil) { cSer, cCached, _ in
+            if let pinnedCertDer, !pinnedCertDer.isEmpty {
+                return pinnedCertDer.withUnsafeBytes { rawBuf in
+                    var dopts = quaderno_discover_opts_t()
+                    dopts.mode = mode.cValue
+                    dopts.serial_hint = cSer
+                    dopts.cached_wifi_addr = cCached
+                    dopts.pinned_cert_der = rawBuf.bindMemory(to: UInt8.self).baseAddress
+                    dopts.pinned_cert_len = pinnedCertDer.count
+                    dopts.timeout_ms = timeoutMs
+                    return quaderno_discover_ex(&dopts, &addrBuf, addrBuf.count, &errBuf, errBuf.count)
+                }
+            }
+            var dopts = quaderno_discover_opts_t()
+            dopts.mode = mode.cValue
+            dopts.serial_hint = cSer
+            dopts.cached_wifi_addr = cCached
+            dopts.timeout_ms = timeoutMs
+            return quaderno_discover_ex(&dopts, &addrBuf, addrBuf.count, &errBuf, errBuf.count)
         }
         guard rc == 0 else {
-            throw QuadernoError(code: .unreachable, message: String(cString: errBuf))
+            let code = QuadernoErrorCode(rawValue: rc) ?? .unreachable
+            throw QuadernoError(code: code, message: String(cString: errBuf))
         }
         return String(cString: addrBuf)
     }
@@ -388,7 +417,6 @@ public actor QuadernoSession {
             init(_ provider: @escaping () -> String?) { self.provider = provider }
         }
         let box = PinBox(pinProvider)
-        let ud = Unmanaged.passUnretained(box).toOpaque()
         let cb: quaderno_pin_cb = { pinOut, pinCap, ctx in
             guard let pinOut, let ctx else { return -1 }
             let box = Unmanaged<PinBox>.fromOpaque(ctx).takeUnretainedValue()
@@ -401,12 +429,15 @@ public actor QuadernoSession {
         }
 
         var err = quaderno_error_t()
-        let rc = withOptionalCStrings(addr, configDir, nil) { cAddr, cCfg, _ in
-            var opts = quaderno_options_t()
-            opts.addr = cAddr
-            opts.conn_mode = mode.cValue
-            opts.config_dir = cCfg
-            return quaderno_pair(&opts, cb, ud, force ? 1 : 0, &err)
+        let rc = withExtendedLifetime(box) {
+            let ud = Unmanaged.passUnretained(box).toOpaque()
+            return withOptionalCStrings(addr, configDir, nil) { cAddr, cCfg, _ in
+                var opts = quaderno_options_t()
+                opts.addr = cAddr
+                opts.conn_mode = mode.cValue
+                opts.config_dir = cCfg
+                return quaderno_pair(&opts, cb, ud, force ? 1 : 0, &err)
+            }
         }
         guard rc == QUADERNO_OK else { throw QuadernoError(err) }
     }

@@ -2,6 +2,13 @@
 
 Cross-platform C11 library (with an optional header-only C++17 RAII wrapper) for the **Fujitsu QUADERNO** (Gen 2 / 3C, Sony DPT) Web API `v2.1`.
 
+## Documentation
+
+- **[Developer Guide (C11 & C++17)](docs/developer-guide.md)** — Architecture & security model, build integration (CMake, Make), pairing, discovery modes, error handling, streaming uploads/downloads, custom transports, and C11 / C++17 examples.
+- **[Full API Reference](docs/api-reference.md)** — Complete reference for `quaderno.h`, `quaderno_transport.h`, and `quaderno.hpp` (all error codes, structs, callbacks, ownership rules, and functions).
+- **[Swift Developer Guide](docs/swift-guide.md)** — SwiftPM `CQuaderno` setup, Homebrew OpenSSL flags, `QuadernoSession` actor usage, pinned-cert discovery, pairing, and Swift/C ARC safety rules.
+- **[macOS Finder Drive](macos/QuadernoDrive/README.md)** — `NSFileProviderReplicatedExtension` + menu-bar app using `CQuaderno`.
+
 ## Architecture
 
 `libquaderno` separates the portable protocol core from OS-specific connectivity via two layers:
@@ -11,8 +18,8 @@ Cross-platform C11 library (with an optional header-only C++17 RAII wrapper) for
    - **macOS** (`usb_macos.c`): `IOKit` (`IOUSBHostDevice`) + POSIX `termios` (`/dev/cu.usbmodem*`) — sends the **ECM** switch frame (`0x01`).
    - **Windows** (`usb_win32.c`): `SetupAPI` (`GUID_DEVCLASS_PORTS` / `GUID_DEVCLASS_NET`) + Win32 COM port (`CreateFileA`/`WriteFile`) + `IP Helper` (`GetAdaptersAddresses`) — sends the **RNDIS** switch frame (`0x00`).
 2. **Runtime vtable plugins** (`include/quaderno_transport.h`):
-   - `quaderno_transport_t`: byte-stream I/O (default: `quaderno_transport_openssl_new()`, OpenSSL 3 TLS 1.2/1.3 + leaf X.509 DER pinning over POSIX sockets / Winsock2). Swap in a custom transport for mocks, tunnels, or alternative TLS stacks.
-   - `quaderno_discovery_t`: device discovery (built-in OS USB backend + portable UDP multicast mDNS `_dp_fujitsu._tcp.local` backend).
+   - `quaderno_transport_t`: byte-stream I/O (default: `quaderno_transport_openssl_new()`, OpenSSL 3 TLS 1.2+ with leaf X.509 DER pinning over POSIX sockets / Winsock2). Swap in a custom transport for mocks, tunnels, or alternative TLS stacks.
+   - `quaderno_discovery_t`: device discovery (built-in OS USB backend with re-enumeration handling + Wi-Fi discovery with `wifi_addr.dat` TLS-pinned cache, macOS Bonjour `<dns_sd.h>` / Linux Avahi cache fast-paths, and LAN-pinned UDP multicast `_dp_fujitsu._tcp.local`).
 
 ### USB mode-switch protocol
 
@@ -46,7 +53,20 @@ Cross-platform C11 library (with an optional header-only C++17 RAII wrapper) for
 
 ```bash
 make          # builds libquaderno.a
+make cli      # builds the example ./qd client (mirrors Python quaderno CLI)
 make test     # builds and runs offline C and C++17 test suites
+```
+
+### Example CLI (`qd`)
+
+`examples/quaderno_cli/` provides a full C++17 CLI client (`qd`) mirroring Python `quaderno` 1.0.0 (`pair`, `addr`, `ping`, `info`, `ls`, `get`, `put`, `rm`, `mkdir`, `mv`, `cp`, `replace`, `annotations`, `search`, `sync`, `open`, `viewing`, `marks`, `screenshot`, `pastlog`, `config`, `time`, `templates`, `wifi`, `power`, `firmware`, `pen-buttons`, `certs`):
+
+```bash
+make cli
+./qd --help
+./qd pair
+./qd ls -l
+./qd sync ~/quaderno-backup
 ```
 
 ### CMake (Linux, macOS, Windows)
@@ -58,6 +78,30 @@ ctest --test-dir build --output-on-failure
 ```
 
 To build a shared library (`.so` / `.dylib` / `.dll`), configure with `-DBUILD_SHARED_LIBS=ON`.
+
+### Installing & Linux Packaging
+
+`CMakeLists.txt` supports `GNUInstallDirs`, `DESTDIR`, `SOVERSION 1` with `-fvisibility=hidden` (exporting only `quaderno_*`), `pkg-config` (`libquaderno.pc`), and CMake config packages (`find_package(libquaderno CONFIG)` -> `libquaderno::quaderno`):
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_SHARED_LIBS=ON \
+  -DQUADERNO_USE_SYSTEM_YYJSON=ON \
+  -DQUADERNO_INSTALL_UDEV_RULES=ON
+cmake --build build
+sudo cmake --install build --prefix /usr/local
+```
+
+This installs:
+- `libquaderno.so.1.0.0` (with `libquaderno.so.1` / `libquaderno.so` symlinks), headers (`quaderno.h`, `quaderno_transport.h`, `quaderno.hpp`), `libquaderno.pc`, and `libquadernoConfig.cmake`.
+- The `qd` CLI (renameable via `-DQUADERNO_CLI_NAME=...`), man page [`docs/qd.1`](docs/qd.1), and live-path zsh/bash completions ([`completions/_qd`](completions/_qd), [`completions/qd.bash`](completions/qd.bash)).
+- On Linux when `-DQUADERNO_INSTALL_UDEV_RULES=ON`: declarative udev rules ([`contrib/linux/60-quaderno.rules`](contrib/linux/60-quaderno.rules)) plus example [`quaderno.nmconnection`](contrib/linux/quaderno.nmconnection) (NetworkManager) and [`99-quaderno.network`](contrib/linux/99-quaderno.network) (`systemd-networkd`) profiles with IPv4 and IPv6 Router Advertisements disabled.
+
+Consuming from a C/C++ project via `pkg-config`:
+
+```bash
+cc -std=c11 app.c $(pkg-config --cflags --libs libquaderno) -o app
+```
 
 ### SwiftPM & macOS Finder Integration (`FileProvider`)
 
@@ -123,7 +167,7 @@ Pass a custom `quaderno_transport_t *` via `opts.transport` to run over a tunnel
 
 ## Credentials directory
 
-Credentials (`deviceid.dat`, `privatekey.dat`, `publickey.dat`, `devicecert.bin`, `serial.dat`) are compatible with the Python `quaderno` client:
+Credentials (`deviceid.dat`, `privatekey.dat`, `publickey.dat`, `devicecert.bin`, `serial.dat`, `wifi_addr.dat`) are written atomically and are compatible with the Python `quaderno` 1.0.0 client:
 
 - `$QUADERNO_CONFIG` if set
 - Linux / macOS: `~/.config/quaderno` (or `$XDG_CONFIG_HOME/quaderno`)

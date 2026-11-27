@@ -77,6 +77,12 @@ int q_base64_decode(const char *b64, uint8_t **out, size_t *out_len) {
     size_t pad = 0;
     if (clean[clen - 1] == '=') pad++;
     if (clen >= 2 && clean[clen - 2] == '=') pad++;
+    for (size_t i = 0; i < clen - pad; ++i) {
+        unsigned char c = (unsigned char)clean[i];
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+              || (c >= '0' && c <= '9') || c == '+' || c == '/';
+        if (!ok) { free(clean); return -1; }
+    }
     uint8_t *buf = malloc((clen / 4) * 3 + 1);
     if (!buf) { free(clean); return -1; }
     int n = EVP_DecodeBlock(buf, (const unsigned char *)clean, (int)clen);
@@ -100,21 +106,28 @@ int q_crypto_generate_keypair(char **priv_pem_out, char **pub_pem_out) {
     }
     char *pdata = NULL;
     long plen = BIO_get_mem_data(pbio, &pdata);
+    if (plen <= 0 || !pdata) { BIO_free(pbio); EVP_PKEY_free(pkey); return -1; }
     char *priv_pem = malloc((size_t)plen + 1);
-    if (!priv_pem) { BIO_free(pbio); EVP_PKEY_free(pkey); return -1; }
+    if (!priv_pem) {
+        OPENSSL_cleanse(pdata, (size_t)plen);
+        BIO_free(pbio);
+        EVP_PKEY_free(pkey);
+        return -1;
+    }
     memcpy(priv_pem, pdata, (size_t)plen);
     priv_pem[plen] = '\0';
+    OPENSSL_cleanse(pdata, (size_t)plen);
     BIO_free(pbio);
 
     /* Public key: X.509 SPKI DER wrapped in "RSA PUBLIC KEY" PEM label */
     unsigned char *spki = NULL;
     int spki_len = i2d_PUBKEY(pkey, &spki);
     EVP_PKEY_free(pkey);
-    if (spki_len <= 0 || !spki) { free(priv_pem); return -1; }
+    if (spki_len <= 0 || !spki) { q_free_secret_str(priv_pem); return -1; }
 
     char *b64 = q_base64_encode(spki, (size_t)spki_len);
     OPENSSL_free(spki);
-    if (!b64) { free(priv_pem); return -1; }
+    if (!b64) { q_free_secret_str(priv_pem); return -1; }
 
     qbuf_t pub;
     qbuf_init(&pub);
@@ -127,7 +140,7 @@ int q_crypto_generate_keypair(char **priv_pem_out, char **pub_pem_out) {
     }
     if (rc == 0) rc = qbuf_append_str(&pub, "-----END RSA PUBLIC KEY-----\n");
     free(b64);
-    if (rc != 0) { free(priv_pem); qbuf_free(&pub); return -1; }
+    if (rc != 0) { q_free_secret_str(priv_pem); qbuf_free(&pub); return -1; }
 
     *priv_pem_out = priv_pem;
     *pub_pem_out = pub.data;
@@ -213,6 +226,22 @@ int q_crypto_memeq(const void *a, const void *b, size_t n) {
     return CRYPTO_memcmp(a, b, n) == 0 ? 1 : 0;
 }
 
+void q_cleanse(void *ptr, size_t n) {
+    if (ptr && n > 0) OPENSSL_cleanse(ptr, n);
+}
+
+void q_free_secret_str(char *s) {
+    if (!s) return;
+    OPENSSL_cleanse(s, strlen(s));
+    free(s);
+}
+
+void q_free_secret_buf(void *p, size_t n) {
+    if (!p) return;
+    if (n > 0) OPENSSL_cleanse(p, n);
+    free(p);
+}
+
 int q_crypto_wrap(const uint8_t *plain, size_t plain_len,
                   const uint8_t auth_key[32], const uint8_t kw_key[16],
                   uint8_t **out, size_t *out_len) {
@@ -270,10 +299,15 @@ int q_crypto_unwrap(const uint8_t *wrapped, size_t wrapped_len,
                 *plain_len_out = body_len;
                 ok = 1;
             }
+            OPENSSL_cleanse(want_tag, sizeof(want_tag));
         }
     }
     EVP_CIPHER_CTX_free(cctx);
-    if (!ok) { free(pt); return -1; }
+    if (!ok) {
+        OPENSSL_cleanse(pt, ct_len + 16);
+        free(pt);
+        return -1;
+    }
     return 0;
 }
 
@@ -289,6 +323,10 @@ int q_cert_to_der(const uint8_t *in, size_t in_len, uint8_t **der_out, size_t *d
     } else if (in[0] == 0x30) {
         const unsigned char *p = in;
         x = d2i_X509(NULL, &p, (long)in_len);
+        if (x && p != in + in_len) {
+            X509_free(x);
+            x = NULL;
+        }
     }
     if (!x) return -1;
     unsigned char *der = NULL;

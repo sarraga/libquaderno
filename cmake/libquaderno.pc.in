@@ -1,0 +1,13 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=@QUADERNO_PC_LIBDIR@
+includedir=@QUADERNO_PC_INCLUDEDIR@
+
+Name: libquaderno
+Description: Portable C11/C++17 client library for the Fujitsu QUADERNO (Sony DPT) Web API v2.1
+URL: https://github.com/sarraga/libquaderno
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lquaderno
+Libs.private: @QUADERNO_PC_LIBS_PRIVATE@
+Requires.private: openssl@QUADERNO_PC_REQUIRES_PRIVATE@
+Cflags: -I${includedir}@QUADERNO_PC_CFLAGS_EXTRA@

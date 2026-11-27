@@ -10,43 +10,86 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if !defined(_WIN32)
+#  include <sys/stat.h>
+#endif
+
 #define QUADERNO_UPLOAD_CHUNK (8u * 1024u * 1024u)
 
 /* --- JSON parsing helpers ----------------------------------------------------- */
 
-static void parse_entry(const qjson_val_t *j, quaderno_entry_t *out) {
+static int dup_opt_str(const char *src, char **dst) {
+    if (!src) { *dst = NULL; return 0; }
+    *dst = q_strdup(src);
+    return *dst ? 0 : -1;
+}
+
+static quaderno_err_t parse_entry(const qjson_val_t *j, quaderno_entry_t *out,
+                                  quaderno_error_t *err) {
     memset(out, 0, sizeof(*out));
     out->file_size = -1;
     out->total_pages = -1;
     out->current_page = -1;
-    if (!qjson_is_obj(j)) return;
-    out->id = q_strdup(qjson_str(j, "entry_id"));
-    out->name = q_strdup(qjson_str(j, "entry_name"));
-    out->path = q_strdup(qjson_str(j, "entry_path"));
+    if (!qjson_is_obj(j)) {
+        return q_err_set(err, QUADERNO_ERR_PROTOCOL, 200, NULL, "entry is not a JSON object");
+    }
+    const char *eid = qjson_str(j, "entry_id");
+    if (!eid) {
+        return q_err_set(err, QUADERNO_ERR_PROTOCOL, 200, NULL, "entry missing text 'entry_id'");
+    }
+
+    const char *s_name = NULL, *s_path = NULL, *s_type = NULL, *s_parent = NULL;
+    const char *s_ext = NULL, *s_title = NULL, *s_author = NULL, *s_dtype = NULL;
+    const char *s_rev = NULL, *s_hash = NULL, *s_cdate = NULL, *s_mdate = NULL, *s_rdate = NULL;
+    if (qjson_opt_str(j, "entry_name", &s_name) != 0
+        || qjson_opt_str(j, "entry_path", &s_path) != 0
+        || qjson_opt_str(j, "entry_type", &s_type) != 0
+        || qjson_opt_str(j, "parent_folder_id", &s_parent) != 0
+        || qjson_opt_str(j, "ext_id", &s_ext) != 0
+        || qjson_opt_str(j, "title", &s_title) != 0
+        || qjson_opt_str(j, "author", &s_author) != 0
+        || qjson_opt_str(j, "document_type", &s_dtype) != 0
+        || qjson_opt_str(j, "file_revision", &s_rev) != 0
+        || qjson_opt_str(j, "file_hash", &s_hash) != 0
+        || qjson_opt_str(j, "created_date", &s_cdate) != 0
+        || qjson_opt_str(j, "modified_date", &s_mdate) != 0
+        || qjson_opt_str(j, "reading_date", &s_rdate) != 0) {
+        return q_err_set(err, QUADERNO_ERR_PROTOCOL, 200, NULL, "entry has non-text metadata field");
+    }
+
+    if (dup_opt_str(eid, &out->id) != 0
+        || dup_opt_str(s_name, &out->name) != 0
+        || dup_opt_str(s_path, &out->path) != 0
+        || dup_opt_str(s_type, &out->type) != 0
+        || dup_opt_str(s_parent, &out->parent_id) != 0
+        || dup_opt_str(s_ext, &out->ext_id) != 0
+        || dup_opt_str(s_title, &out->title) != 0
+        || dup_opt_str(s_author, &out->author) != 0
+        || dup_opt_str(s_dtype, &out->document_type) != 0
+        || dup_opt_str(s_rev, &out->revision) != 0
+        || dup_opt_str(s_hash, &out->file_hash) != 0
+        || dup_opt_str(s_cdate, &out->created_date) != 0
+        || dup_opt_str(s_mdate, &out->modified_date) != 0
+        || dup_opt_str(s_rdate, &out->reading_date) != 0) {
+        quaderno_entry_free(out);
+        return q_err_set(err, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
+    }
     if (out->path) {
         size_t n = strlen(out->path);
         while (n > 0 && out->path[n - 1] == '/') out->path[--n] = '\0';
     }
-    out->type = q_strdup(qjson_str(j, "entry_type"));
-    out->parent_id = q_strdup(qjson_str(j, "parent_folder_id"));
-    out->ext_id = q_strdup(qjson_str(j, "ext_id"));
-    out->title = q_strdup(qjson_str(j, "title"));
-    out->author = q_strdup(qjson_str(j, "author"));
-    out->document_type = q_strdup(qjson_str(j, "document_type"));
-    out->revision = q_strdup(qjson_str(j, "file_revision"));
-    out->file_hash = q_strdup(qjson_str(j, "file_hash"));
-    out->created_date = q_strdup(qjson_str(j, "created_date"));
-    out->modified_date = q_strdup(qjson_str(j, "modified_date"));
-    out->reading_date = q_strdup(qjson_str(j, "reading_date"));
     int64_t v = 0;
     if (qjson_int64(j, "file_size", &v) == 0) out->file_size = v;
     if (qjson_int64(j, "total_page", &v) == 0) out->total_pages = (int)v;
     if (qjson_int64(j, "current_page", &v) == 0) out->current_page = (int)v;
+    return QUADERNO_OK;
 }
 
 static quaderno_err_t call_json_obj(quaderno_t *dev, const char *method, const char *path,
                                     const char *body, qjson_doc_t **doc_out,
                                     const qjson_val_t **root_out) {
+    if (!path)
+        return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
     qhttp_resp_t r;
     memset(&r, 0, sizeof(r));
     quaderno_err_t rc = qhttp_call(dev, method, path,
@@ -69,6 +112,8 @@ static quaderno_err_t call_json_obj(quaderno_t *dev, const char *method, const c
 
 static quaderno_err_t call_empty(quaderno_t *dev, const char *method, const char *path,
                                  const char *body) {
+    if (!path)
+        return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
     qhttp_resp_t r;
     memset(&r, 0, sizeof(r));
     quaderno_err_t rc = qhttp_call(dev, method, path,
@@ -112,9 +157,9 @@ quaderno_err_t quaderno_resolve(quaderno_t *dev, const char *path, int use_v2,
     quaderno_err_t rc = call_json_obj(dev, "GET", url.data, NULL, &doc, &j);
     qbuf_free(&url);
     if (rc != QUADERNO_OK) return rc;
-    parse_entry(j, out);
+    rc = parse_entry(j, out, &dev->last_error);
     qjson_free(doc);
-    return QUADERNO_OK;
+    return rc;
 }
 
 quaderno_err_t quaderno_resolve_ext_id(quaderno_t *dev, const char *ext_id,
@@ -129,9 +174,9 @@ quaderno_err_t quaderno_resolve_ext_id(quaderno_t *dev, const char *ext_id,
     quaderno_err_t rc = call_json_obj(dev, "GET", url.data, NULL, &doc, &j);
     qbuf_free(&url);
     if (rc != QUADERNO_OK) return rc;
-    parse_entry(j, out);
+    rc = parse_entry(j, out, &dev->last_error);
     qjson_free(doc);
-    return QUADERNO_OK;
+    return rc;
 }
 
 quaderno_err_t quaderno_get_document(quaderno_t *dev, const char *doc_id, int use_v2,
@@ -146,9 +191,9 @@ quaderno_err_t quaderno_get_document(quaderno_t *dev, const char *doc_id, int us
     quaderno_err_t rc = call_json_obj(dev, "GET", url.data, NULL, &doc, &j);
     qbuf_free(&url);
     if (rc != QUADERNO_OK) return rc;
-    parse_entry(j, out);
+    rc = parse_entry(j, out, &dev->last_error);
     qjson_free(doc);
-    return QUADERNO_OK;
+    return rc;
 }
 
 quaderno_err_t quaderno_get_folder(quaderno_t *dev, const char *folder_id, int use_v2,
@@ -163,14 +208,72 @@ quaderno_err_t quaderno_get_folder(quaderno_t *dev, const char *folder_id, int u
     quaderno_err_t rc = call_json_obj(dev, "GET", url.data, NULL, &doc, &j);
     qbuf_free(&url);
     if (rc != QUADERNO_OK) return rc;
-    parse_entry(j, out);
+    rc = parse_entry(j, out, &dev->last_error);
     qjson_free(doc);
+    return rc;
+}
+
+static int entry_list_contains_id(const quaderno_entry_list_t *list, const char *id) {
+    if (!id) return 0;
+    for (size_t k = 0; k < list->count; ++k) {
+        if (list->items[k].id && strcmp(list->items[k].id, id) == 0) return 1;
+    }
+    return 0;
+}
+
+static int entry_list_append(quaderno_entry_list_t *list, size_t *cap,
+                             const quaderno_entry_t *entry) {
+    if (list->count == *cap) {
+        size_t ncap = *cap ? *cap * 2 : 16;
+        quaderno_entry_t *ni = realloc(list->items, ncap * sizeof(*ni));
+        if (!ni) return -1;
+        list->items = ni;
+        *cap = ncap;
+    }
+    list->items[list->count++] = *entry;
+    return 0;
+}
+
+static quaderno_err_t ingest_entry_page(quaderno_t *dev, const qjson_val_t *arr,
+                                        size_t max_limit, quaderno_entry_list_t *out,
+                                        size_t *cap, size_t *added_out) {
+    *added_out = 0;
+    qjson_arr_iter_t it;
+    qjson_arr_iter_init(arr, &it);
+    const qjson_val_t *elem;
+    while ((elem = qjson_arr_iter_next(&it)) != NULL) {
+        if (max_limit > 0 && out->count >= max_limit) break;
+        quaderno_entry_t parsed;
+        quaderno_err_t rc = parse_entry(elem, &parsed, &dev->last_error);
+        if (rc != QUADERNO_OK) return rc;
+        if (entry_list_contains_id(out, parsed.id)) {
+            quaderno_entry_free(&parsed);
+            continue;
+        }
+        if (entry_list_append(out, cap, &parsed) != 0) {
+            quaderno_entry_free(&parsed);
+            return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
+        }
+        (*added_out)++;
+    }
     return QUADERNO_OK;
 }
 
+/**
+ * Paginate through a listing or search endpoint in 500-item slices until
+ * exhausted, max_limit is reached, or a page adds zero unseen entry_ids
+ * (deduplication guards against firmware infinite-pagination bugs).
+ *
+ * @param dev       Active session handle.
+ * @param base_url  Endpoint path with optional existing query string.
+ * @param max_limit Maximum entries to collect (0 = unlimited).
+ * @param out       [out] Populated list; cleared and freed automatically on error.
+ */
 static quaderno_err_t fetch_paged_entries(quaderno_t *dev, const char *base_url,
                                           size_t max_limit, quaderno_entry_list_t *out) {
     memset(out, 0, sizeof(*out));
+    if (!base_url)
+        return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
     size_t cap = 0;
     const char *sep = strchr(base_url, '?') ? "&" : "?";
 
@@ -196,26 +299,12 @@ static quaderno_err_t fetch_paged_entries(quaderno_t *dev, const char *base_url,
         qjson_int64(j, "count", &total);
         out->total_count = total > 0 ? (size_t)total : 0;
 
-        qjson_arr_iter_t it;
-        qjson_arr_iter_init(arr, &it);
-        const qjson_val_t *elem;
-        while ((elem = qjson_arr_iter_next(&it)) != NULL) {
-            if (max_limit > 0 && out->count >= max_limit) break;
-            if (out->count == cap) {
-                size_t ncap = cap ? cap * 2 : 16;
-                quaderno_entry_t *ni = realloc(out->items, ncap * sizeof(*ni));
-                if (!ni) {
-                    qjson_free(doc);
-                    quaderno_entry_list_free(out);
-                    return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
-                }
-                out->items = ni;
-                cap = ncap;
-            }
-            parse_entry(elem, &out->items[out->count++]);
-        }
+        size_t added = 0;
+        rc = ingest_entry_page(dev, arr, max_limit, out, &cap, &added);
         qjson_free(doc);
-        if (got == 0 || out->count >= out->total_count || (max_limit > 0 && out->count >= max_limit))
+        if (rc != QUADERNO_OK) { quaderno_entry_list_free(out); return rc; }
+        if (got == 0 || added == 0 || out->count >= out->total_count
+            || (max_limit > 0 && out->count >= max_limit))
             break;
     }
     return QUADERNO_OK;
@@ -331,11 +420,141 @@ quaderno_err_t quaderno_download(quaderno_t *dev, const char *doc_id,
     return rc;
 }
 
+static int seek_upload_file(FILE *f, int64_t offset) {
+#if defined(_WIN32)
+    return _fseeki64(f, offset, SEEK_SET);
+#else
+    return fseeko(f, (off_t)offset, SEEK_SET);
+#endif
+}
+
+static int read_upload_chunk(uint8_t *buf, size_t max_len, int64_t remaining,
+                             quaderno_read_cb rcb, void *rud, size_t *got_out) {
+    size_t got = 0;
+    while (got < max_len && (int64_t)got < remaining) {
+        size_t want = max_len - got;
+        if ((int64_t)want > remaining - (int64_t)got)
+            want = (size_t)(remaining - (int64_t)got);
+        quaderno_ssize_t n = rcb(buf + got, want, rud);
+        if (n < 0) return -1;
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    *got_out = got;
+    return 0;
+}
+
+static int build_multipart_chunk(const char *base_path, const char *filename,
+                                 const char *extra_qs, int64_t offset, int64_t total_bytes,
+                                 const uint8_t *chunk, size_t chunk_len,
+                                 qbuf_t *url, qbuf_t *ctype, qbuf_t *body) {
+    char boundary[37];
+    q_crypto_uuid4(boundary);
+    qbuf_init(url); qbuf_init(ctype); qbuf_init(body);
+    int berr = 0;
+    berr |= qbuf_append_fmt(ctype, "multipart/form-data; boundary=%s", boundary);
+    berr |= qbuf_append_fmt(body,
+                            "--%s\r\n"
+                            "Content-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n"
+                            "Content-Type: application/octet-stream\r\n\r\n",
+                            boundary, filename ? filename : "altair.pdf");
+    berr |= qbuf_append(body, chunk, chunk_len);
+    berr |= qbuf_append_fmt(body, "\r\n--%s--\r\n", boundary);
+    berr |= qbuf_append_fmt(url, "%s?offset_bytes=%lld&total_bytes=%lld",
+                            base_path, (long long)offset, (long long)total_bytes);
+    if (extra_qs && extra_qs[0]) berr |= qbuf_append_fmt(url, "&%s", extra_qs);
+    return (berr == 0 && url->data && ctype->data && body->data) ? 0 : -1;
+}
+
+static quaderno_err_t parse_upload_ack(const qhttp_resp_t *r, quaderno_upload_result_t *ack,
+                                       quaderno_error_t *err) {
+    memset(ack, 0, sizeof(*ack));
+    qjson_doc_t *doc = qjson_parse(r->body.data ? r->body.data : "", r->body.len);
+    const qjson_val_t *j = qjson_root(doc);
+    if (!doc || !qjson_is_obj(j)) {
+        qjson_free(doc);
+        return q_err_set(err, QUADERNO_ERR_PROTOCOL, 200, NULL, "invalid upload response JSON");
+    }
+    if (qjson_int64(j, "current_bytes", &ack->current_bytes) != 0) {
+        qjson_free(doc);
+        return q_err_set(err, QUADERNO_ERR_PROTOCOL, 200, NULL,
+                         "upload response missing current_bytes");
+    }
+    qjson_int64(j, "received_bytes", &ack->received_bytes);
+    const char *comp = qjson_str(j, "completed");
+    const char *rev = qjson_str(j, "file_revision");
+    ack->completed = (comp && strcmp(comp, "yes") == 0) ? 1 : 0;
+    q_strlcpy(ack->file_revision, rev ? rev : "", sizeof(ack->file_revision));
+    qjson_free(doc);
+    return QUADERNO_OK;
+}
+
+static quaderno_err_t validate_and_sync_offset(FILE *seek_file, int64_t prev_offset, size_t got,
+                                               const quaderno_upload_result_t *ack,
+                                               int64_t total_bytes, int *done_out,
+                                               quaderno_error_t *err) {
+    *done_out = 0;
+    if (ack->current_bytes < 0 || ack->current_bytes > total_bytes) {
+        return q_err_set(err, QUADERNO_ERR_PROTOCOL, 200, NULL,
+                         "upload returned out-of-range offset %lld (size %lld)",
+                         (long long)ack->current_bytes, (long long)total_bytes);
+    }
+    if (ack->current_bytes >= total_bytes) {
+        *done_out = 1;
+        if (!ack->completed) {
+            return q_err_set(err, QUADERNO_ERR_HTTP, 200, NULL,
+                             "upload finished but device did not mark completed=yes");
+        }
+        return QUADERNO_OK;
+    }
+    if (got == 0 || ack->current_bytes <= prev_offset)
+        return q_err_set(err, QUADERNO_ERR_HTTP, 200, NULL, "upload stalled");
+    if (ack->current_bytes == prev_offset + (int64_t)got) return QUADERNO_OK;
+
+    if (!seek_file) {
+        return q_err_set(err, QUADERNO_ERR_PROTOCOL, 200, NULL,
+                         "device acknowledged partial chunk (%lld vs %lld) on non-seekable stream",
+                         (long long)ack->current_bytes, (long long)(prev_offset + (int64_t)got));
+    }
+    if (seek_upload_file(seek_file, ack->current_bytes) != 0) {
+        return q_err_set(err, QUADERNO_ERR_IO, 0, NULL,
+                         "failed to seek upload file to offset %lld",
+                         (long long)ack->current_bytes);
+    }
+    return QUADERNO_OK;
+}
+
+/**
+ * Upload a payload in <= 8 MiB multipart/form-data chunks with offset verification:
+ *
+ *   offset = 0
+ *   +--> read_upload_chunk(<= 8 MiB) --> build_multipart_chunk(offset, total)
+ *   |            |
+ *   |            v
+ *   |    PUT base_path?offset_bytes=...&total_bytes=...  -->  parse_upload_ack()
+ *   |            |
+ *   |            v
+ *   |    validate_and_sync_offset():
+ *   |      - cur < 0 || cur > total        --> QUADERNO_ERR_PROTOCOL
+ *   |      - cur >= total                  --> check completed=="yes", finish
+ *   |      - got == 0 || cur <= prev       --> QUADERNO_ERR_HTTP ("upload stalled")
+ *   |      - cur != prev + got (partial):
+ *   |          * seek_file != NULL         --> fseeko(seek_file, cur) & loop
+ *   |          * seek_file == NULL         --> QUADERNO_ERR_PROTOCOL (cannot rewind)
+ *   +---- offset = cur --------------------+
+ *
+ * @param seek_file Backing FILE* for local-file uploads (enables rewind), or NULL for streams.
+ * @param out       [out] Optional final server acknowledgment (may be NULL).
+ */
 static quaderno_err_t send_chunked_multipart(quaderno_t *dev, const char *base_path,
                                              const char *filename, const char *extra_qs,
                                              int64_t total_bytes, quaderno_read_cb rcb, void *rud,
-                                             quaderno_upload_result_t *out) {
+                                             FILE *seek_file, quaderno_upload_result_t *out) {
     if (out) memset(out, 0, sizeof(*out));
+    if (!base_path)
+        return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
+    if (total_bytes < 0)
+        return q_err_set(&dev->last_error, QUADERNO_ERR_INVALID_ARG, 0, NULL, "negative total_bytes");
     uint8_t *chunk = malloc(QUADERNO_UPLOAD_CHUNK);
     if (!chunk) return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
 
@@ -344,87 +563,39 @@ static quaderno_err_t send_chunked_multipart(quaderno_t *dev, const char *base_p
 
     while (1) {
         size_t got = 0;
-        while (got < QUADERNO_UPLOAD_CHUNK && offset + (int64_t)got < total_bytes) {
-            size_t want = QUADERNO_UPLOAD_CHUNK - got;
-            if ((int64_t)want > total_bytes - offset - (int64_t)got)
-                want = (size_t)(total_bytes - offset - (int64_t)got);
-            quaderno_ssize_t n = rcb(chunk + got, want, rud);
-            if (n < 0) {
-                rc = q_err_set(&dev->last_error, QUADERNO_ERR_IO, 0, NULL, "upload read callback failed");
-                goto done;
-            }
-            if (n == 0) break;
-            got += (size_t)n;
+        if (read_upload_chunk(chunk, QUADERNO_UPLOAD_CHUNK, total_bytes - offset, rcb, rud, &got) != 0) {
+            rc = q_err_set(&dev->last_error, QUADERNO_ERR_IO, 0, NULL, "upload read callback failed");
+            break;
         }
 
-        char boundary[37];
-        q_crypto_uuid4(boundary);
-        qbuf_t body, ctype, url;
-        qbuf_init(&body); qbuf_init(&ctype); qbuf_init(&url);
-        qbuf_append_fmt(&ctype, "multipart/form-data; boundary=%s", boundary);
-        qbuf_append_fmt(&body,
-                        "--%s\r\n"
-                        "Content-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n"
-                        "Content-Type: application/octet-stream\r\n\r\n",
-                        boundary, filename ? filename : "altair.pdf");
-        qbuf_append(&body, chunk, got);
-        qbuf_append_fmt(&body, "\r\n--%s--\r\n", boundary);
-
-        qbuf_append_fmt(&url, "%s?offset_bytes=%lld&total_bytes=%lld",
-                        base_path, (long long)offset, (long long)total_bytes);
-        if (extra_qs && extra_qs[0]) qbuf_append_fmt(&url, "&%s", extra_qs);
+        qbuf_t url, ctype, body;
+        if (build_multipart_chunk(base_path, filename, extra_qs, offset, total_bytes,
+                                  chunk, got, &url, &ctype, &body) != 0) {
+            qbuf_free(&url); qbuf_free(&ctype); qbuf_free(&body);
+            rc = q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
+            break;
+        }
 
         qhttp_resp_t r;
         memset(&r, 0, sizeof(r));
         rc = qhttp_call(dev, "PUT", url.data, ctype.data, body.data, body.len,
                         NULL, NULL, NULL, &r, 1);
-        qbuf_free(&body); qbuf_free(&ctype); qbuf_free(&url);
-        if (rc != QUADERNO_OK) goto done;
+        qbuf_free(&url); qbuf_free(&ctype); qbuf_free(&body);
+        if (rc != QUADERNO_OK) break;
 
-        qjson_doc_t *doc = qjson_parse(r.body.data ? r.body.data : "", r.body.len);
+        quaderno_upload_result_t ack;
+        rc = parse_upload_ack(&r, &ack, &dev->last_error);
         qhttp_resp_free(&r);
-        const qjson_val_t *j = qjson_root(doc);
-        if (!doc || !qjson_is_obj(j)) {
-            qjson_free(doc);
-            rc = q_err_set(&dev->last_error, QUADERNO_ERR_PROTOCOL, 200, NULL,
-                           "invalid upload response JSON");
-            goto done;
-        }
-        int64_t cur = 0, rec = 0;
-        if (qjson_int64(j, "current_bytes", &cur) != 0) {
-            qjson_free(doc);
-            rc = q_err_set(&dev->last_error, QUADERNO_ERR_PROTOCOL, 200, NULL,
-                           "upload response missing current_bytes");
-            goto done;
-        }
-        qjson_int64(j, "received_bytes", &rec);
-        const char *comp = qjson_str(j, "completed");
-        const char *rev = qjson_str(j, "file_revision");
-        int is_done = (comp && strcmp(comp, "yes") == 0);
+        if (rc != QUADERNO_OK) break;
+        if (out) *out = ack;
 
-        if (out) {
-            out->completed = is_done;
-            out->current_bytes = cur;
-            out->received_bytes = rec;
-            q_strlcpy(out->file_revision, rev ? rev : "", sizeof(out->file_revision));
-        }
-        qjson_free(doc);
-
-        offset = cur;
-        if (offset >= total_bytes) {
-            if (!is_done) {
-                rc = q_err_set(&dev->last_error, QUADERNO_ERR_HTTP, 200, NULL,
-                               "upload finished but device did not mark completed=yes");
-            }
-            goto done;
-        }
-        if (got == 0) {
-            rc = q_err_set(&dev->last_error, QUADERNO_ERR_IO, 0, NULL, "upload stalled");
-            goto done;
-        }
+        int done = 0;
+        rc = validate_and_sync_offset(seek_file, offset, got, &ack, total_bytes,
+                                      &done, &dev->last_error);
+        if (rc != QUADERNO_OK || done) break;
+        offset = ack.current_bytes;
     }
 
-done:
     free(chunk);
     return rc;
 }
@@ -439,32 +610,47 @@ static quaderno_ssize_t file_read_cb(void *buf, size_t len, void *ud) {
 static int open_file_for_upload(const char *path, FILE **f_out, int64_t *size_out) {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
-    long sz = ftell(f);
-    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
+#if defined(_WIN32)
+    if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    int64_t sz = _ftelli64(f);
+    if (sz < 0 || _fseeki64(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
+#else
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        fclose(f);
+        return -1;
+    }
+    int64_t sz = (int64_t)st.st_size;
+#endif
     *f_out = f;
-    *size_out = (int64_t)sz;
+    *size_out = sz;
     return 0;
 }
 
-quaderno_err_t quaderno_upload_stream(quaderno_t *dev, const char *parent_folder_id,
-                                      const char *file_name, const char *ext_id,
-                                      int64_t total_bytes, quaderno_read_cb cb, void *userdata,
-                                      char *doc_id_out, size_t doc_id_cap) {
-    if (!dev || !parent_folder_id || !file_name || !cb) return QUADERNO_ERR_INVALID_ARG;
+static quaderno_err_t upload_stream_internal(quaderno_t *dev, const char *parent_folder_id,
+                                             const char *file_name, const char *ext_id,
+                                             int64_t total_bytes, quaderno_read_cb cb, void *userdata,
+                                             FILE *seek_file, char *doc_id_out, size_t doc_id_cap) {
+    if (!dev || !parent_folder_id || !file_name || !cb || total_bytes < 0)
+        return QUADERNO_ERR_INVALID_ARG;
     qbuf_t body;
     qbuf_init(&body);
-    qbuf_append_str(&body, "{\"parent_folder_id\":");
-    qbuf_append_json_str(&body, parent_folder_id);
-    qbuf_append_str(&body, ",\"file_name\":");
-    qbuf_append_json_str(&body, file_name);
+    int berr = 0;
+    berr |= qbuf_append_str(&body, "{\"parent_folder_id\":");
+    berr |= qbuf_append_json_str(&body, parent_folder_id);
+    berr |= qbuf_append_str(&body, ",\"file_name\":");
+    berr |= qbuf_append_json_str(&body, file_name);
     if (ext_id) {
-        qbuf_append_str(&body, ",\"ext_id\":");
-        qbuf_append_json_str(&body, ext_id);
+        berr |= qbuf_append_str(&body, ",\"ext_id\":");
+        berr |= qbuf_append_json_str(&body, ext_id);
     } else {
-        qbuf_append_str(&body, ",\"document_source\":\"\"");
+        berr |= qbuf_append_str(&body, ",\"document_source\":\"\"");
     }
-    qbuf_append_str(&body, "}");
+    berr |= qbuf_append_str(&body, "}");
+    if (berr != 0 || !body.data) {
+        qbuf_free(&body);
+        return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
+    }
 
     qjson_doc_t *doc = NULL;
     const qjson_val_t *j = NULL;
@@ -480,6 +666,8 @@ quaderno_err_t quaderno_upload_stream(quaderno_t *dev, const char *parent_folder
     }
     char *doc_id = q_strdup(did);
     qjson_free(doc);
+    if (!doc_id)
+        return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
 
     qbuf_t path;
     qbuf_init(&path);
@@ -487,7 +675,8 @@ quaderno_err_t quaderno_upload_stream(quaderno_t *dev, const char *parent_folder
     qbuf_append_url_enc(&path, doc_id);
     qbuf_append_str(&path, "/file");
 
-    rc = send_chunked_multipart(dev, path.data, "altair.pdf", NULL, total_bytes, cb, userdata, NULL);
+    rc = send_chunked_multipart(dev, path.data, "altair.pdf", NULL, total_bytes, cb, userdata,
+                                seek_file, NULL);
     qbuf_free(&path);
     if (rc != QUADERNO_OK) {
         quaderno_error_t saved = dev->last_error;
@@ -501,6 +690,14 @@ quaderno_err_t quaderno_upload_stream(quaderno_t *dev, const char *parent_folder
     return QUADERNO_OK;
 }
 
+quaderno_err_t quaderno_upload_stream(quaderno_t *dev, const char *parent_folder_id,
+                                      const char *file_name, const char *ext_id,
+                                      int64_t total_bytes, quaderno_read_cb cb, void *userdata,
+                                      char *doc_id_out, size_t doc_id_cap) {
+    return upload_stream_internal(dev, parent_folder_id, file_name, ext_id,
+                                  total_bytes, cb, userdata, NULL, doc_id_out, doc_id_cap);
+}
+
 quaderno_err_t quaderno_upload_file(quaderno_t *dev, const char *parent_folder_id,
                                     const char *file_name, const char *ext_id,
                                     const char *local_path,
@@ -510,8 +707,8 @@ quaderno_err_t quaderno_upload_file(quaderno_t *dev, const char *parent_folder_i
     int64_t sz = 0;
     if (open_file_for_upload(local_path, &f, &sz) != 0)
         return q_err_set(&dev->last_error, QUADERNO_ERR_IO, 0, NULL, "cannot open %s", local_path);
-    quaderno_err_t rc = quaderno_upload_stream(dev, parent_folder_id, file_name, ext_id,
-                                               sz, file_read_cb, f, doc_id_out, doc_id_cap);
+    quaderno_err_t rc = upload_stream_internal(dev, parent_folder_id, file_name, ext_id,
+                                               sz, file_read_cb, f, f, doc_id_out, doc_id_cap);
     fclose(f);
     return rc;
 }
@@ -540,7 +737,7 @@ quaderno_err_t quaderno_replace_file(quaderno_t *dev, const char *doc_id,
     }
     quaderno_err_t rc = send_chunked_multipart(dev, path.data, "altair.pdf",
                                                eqs.len ? eqs.data : NULL,
-                                               sz, file_read_cb, f, out);
+                                               sz, file_read_cb, f, f, out);
     fclose(f);
     qbuf_free(&path); qbuf_free(&eqs);
     return rc;
@@ -820,24 +1017,26 @@ quaderno_err_t quaderno_current_viewing(quaderno_t *dev, quaderno_viewing_t *out
     size_t acount = qjson_is_arr(arr) ? qjson_arr_len(arr) : 0;
     if (acount > 0) {
         out->views = calloc(acount, sizeof(*out->views));
-        if (out->views) {
-            out->count = acount;
-            qjson_arr_iter_t it;
-            qjson_arr_iter_init(arr, &it);
-            const qjson_val_t *v;
-            size_t i = 0;
-            while ((v = qjson_arr_iter_next(&it)) != NULL && i < acount) {
-                out->views[i].entry_id = q_strdup(qjson_str(v, "entry_id"));
-                out->views[i].entry_path = q_strdup(qjson_str(v, "entry_path"));
-                out->views[i].ext_id = q_strdup(qjson_str(v, "ext_id"));
-                out->views[i].title = q_strdup(qjson_str(v, "title"));
-                out->views[i].display_mode = q_strdup(qjson_str(v, "display_mode"));
-                out->views[i].position = q_strdup(qjson_str(v, "position"));
-                int64_t n = 0;
-                if (qjson_int64(v, "current_page", &n) == 0) out->views[i].current_page = (int)n;
-                if (qjson_int64(v, "total_page", &n) == 0) out->views[i].total_pages = (int)n;
-                i++;
-            }
+        if (!out->views) {
+            qjson_free(doc);
+            return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
+        }
+        out->count = acount;
+        qjson_arr_iter_t it;
+        qjson_arr_iter_init(arr, &it);
+        const qjson_val_t *v;
+        size_t i = 0;
+        while ((v = qjson_arr_iter_next(&it)) != NULL && i < acount) {
+            out->views[i].entry_id = q_strdup(qjson_str(v, "entry_id"));
+            out->views[i].entry_path = q_strdup(qjson_str(v, "entry_path"));
+            out->views[i].ext_id = q_strdup(qjson_str(v, "ext_id"));
+            out->views[i].title = q_strdup(qjson_str(v, "title"));
+            out->views[i].display_mode = q_strdup(qjson_str(v, "display_mode"));
+            out->views[i].position = q_strdup(qjson_str(v, "position"));
+            int64_t n = 0;
+            if (qjson_int64(v, "current_page", &n) == 0) out->views[i].current_page = (int)n;
+            if (qjson_int64(v, "total_page", &n) == 0) out->views[i].total_pages = (int)n;
+            i++;
         }
     }
     qjson_free(doc);
@@ -855,18 +1054,28 @@ quaderno_err_t quaderno_preset_marks(quaderno_t *dev, char ***marks_out, size_t 
     size_t acount = qjson_is_arr(arr) ? qjson_arr_len(arr) : 0;
     if (acount > 0) {
         char **list = calloc(acount, sizeof(char *));
-        if (list) {
-            size_t n = 0;
-            qjson_arr_iter_t it;
-            qjson_arr_iter_init(arr, &it);
-            const qjson_val_t *elem;
-            while ((elem = qjson_arr_iter_next(&it)) != NULL && n < acount) {
-                const char *p = qjson_str(elem, "pattern");
-                if (p) list[n++] = q_strdup(p);
-            }
-            *marks_out = list;
-            *count_out = n;
+        if (!list) {
+            qjson_free(doc);
+            return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
         }
+        size_t n = 0;
+        qjson_arr_iter_t it;
+        qjson_arr_iter_init(arr, &it);
+        const qjson_val_t *elem;
+        while ((elem = qjson_arr_iter_next(&it)) != NULL && n < acount) {
+            const char *p = qjson_str(elem, "pattern");
+            if (p) {
+                char *dup = q_strdup(p);
+                if (!dup) {
+                    quaderno_string_list_free(list, n);
+                    qjson_free(doc);
+                    return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
+                }
+                list[n++] = dup;
+            }
+        }
+        *marks_out = list;
+        *count_out = n;
     }
     qjson_free(doc);
     return QUADERNO_OK;
@@ -892,15 +1101,17 @@ quaderno_err_t quaderno_list_templates(quaderno_t *dev, quaderno_template_list_t
     size_t acount = qjson_is_arr(arr) ? qjson_arr_len(arr) : 0;
     if (acount > 0) {
         out->items = calloc(acount, sizeof(*out->items));
-        if (out->items) {
-            out->count = acount;
-            qjson_arr_iter_t it;
-            qjson_arr_iter_init(arr, &it);
-            const qjson_val_t *elem;
-            size_t i = 0;
-            while ((elem = qjson_arr_iter_next(&it)) != NULL && i < acount)
-                parse_template(elem, &out->items[i++]);
+        if (!out->items) {
+            qjson_free(doc);
+            return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
         }
+        out->count = acount;
+        qjson_arr_iter_t it;
+        qjson_arr_iter_init(arr, &it);
+        const qjson_val_t *elem;
+        size_t i = 0;
+        while ((elem = qjson_arr_iter_next(&it)) != NULL && i < acount)
+            parse_template(elem, &out->items[i++]);
     }
     qjson_free(doc);
     return QUADERNO_OK;
@@ -953,7 +1164,7 @@ quaderno_err_t quaderno_upload_template(quaderno_t *dev, const char *template_na
     qbuf_append_str(&url, "/viewer/configs/note_templates/");
     qbuf_append_url_enc(&url, tid);
     qbuf_append_str(&url, "/file");
-    rc = send_chunked_multipart(dev, url.data, "template.pdf", NULL, sz, file_read_cb, f, NULL);
+    rc = send_chunked_multipart(dev, url.data, "template.pdf", NULL, sz, file_read_cb, f, f, NULL);
     fclose(f);
     qbuf_free(&url);
     if (rc != QUADERNO_OK) {
@@ -1125,7 +1336,8 @@ quaderno_err_t quaderno_set_time(quaderno_t *dev, const char *iso8601_utc) {
 
 static void parse_wifi_ap(const qjson_val_t *j, quaderno_wifi_ap_t *out) {
     memset(out, 0, sizeof(*out));
-    q_strlcpy(out->ssid, qjson_str(j, "ssid"), sizeof(out->ssid));
+    const char *raw_ssid = qjson_str(j, "ssid");
+    if (raw_ssid) quaderno_decode_ssid(raw_ssid, out->ssid, sizeof(out->ssid));
     q_strlcpy(out->security, qjson_str(j, "security"), sizeof(out->security));
     q_strlcpy(out->frequency_band, qjson_str(j, "frequency_band"), sizeof(out->frequency_band));
     q_strlcpy(out->rssi_level, qjson_str(j, "rssi_level"), sizeof(out->rssi_level));
@@ -1154,15 +1366,17 @@ quaderno_err_t quaderno_wifi_scan(quaderno_t *dev, quaderno_wifi_ap_list_t *out)
     size_t acount = qjson_is_arr(arr) ? qjson_arr_len(arr) : 0;
     if (acount > 0) {
         out->items = calloc(acount, sizeof(*out->items));
-        if (out->items) {
-            out->count = acount;
-            qjson_arr_iter_t it;
-            qjson_arr_iter_init(arr, &it);
-            const qjson_val_t *elem;
-            size_t i = 0;
-            while ((elem = qjson_arr_iter_next(&it)) != NULL && i < acount)
-                parse_wifi_ap(elem, &out->items[i++]);
+        if (!out->items) {
+            qjson_free(doc);
+            return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
         }
+        out->count = acount;
+        qjson_arr_iter_t it;
+        qjson_arr_iter_init(arr, &it);
+        const qjson_val_t *elem;
+        size_t i = 0;
+        while ((elem = qjson_arr_iter_next(&it)) != NULL && i < acount)
+            parse_wifi_ap(elem, &out->items[i++]);
     }
     qjson_free(doc);
     return QUADERNO_OK;
@@ -1202,6 +1416,7 @@ quaderno_err_t quaderno_wifi_add(quaderno_t *dev, const quaderno_wifi_config_t *
     add_opt_field(&body, "eap_cert", cfg->eap_cert);
     qbuf_append_str(&body, "}");
     quaderno_err_t rc = call_empty(dev, "PUT", "/system/controls/wifi_accesspoints/register", body.data);
+    q_cleanse(body.data, body.cap);
     qbuf_free(&body);
     return rc;
 }
@@ -1278,6 +1493,7 @@ quaderno_err_t quaderno_install_client_cert(quaderno_t *dev, const char *name,
     qbuf_append_str(&body, "}");
     free(b64);
     quaderno_err_t rc = call_empty(dev, "POST", "/system/configs/certificates/client", body.data);
+    q_cleanse(body.data, body.cap);
     qbuf_free(&body);
     return rc;
 }
@@ -1379,7 +1595,7 @@ quaderno_err_t quaderno_upload_firmware(quaderno_t *dev, const char *pkg_path,
     if (open_file_for_upload(pkg_path, &f, &sz) != 0)
         return q_err_set(&dev->last_error, QUADERNO_ERR_IO, 0, NULL, "cannot open %s", pkg_path);
     quaderno_err_t rc = send_chunked_multipart(dev, "/system/controls/update_firmware/file",
-                                               "FwUpdater.pkg", NULL, sz, file_read_cb, f, out);
+                                               "FwUpdater.pkg", NULL, sz, file_read_cb, f, f, out);
     fclose(f);
     return rc;
 }

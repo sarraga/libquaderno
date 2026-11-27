@@ -104,10 +104,17 @@ void qbuf_free(qbuf_t *b) {
 }
 
 int qbuf_reserve(qbuf_t *b, size_t extra) {
-    size_t need = b->len + extra + 1;
+    if (extra > SIZE_MAX - 1u - b->len) return -1;
+    size_t need = b->len + extra + 1u;
     if (need <= b->cap) return 0;
-    size_t ncap = b->cap ? b->cap * 2 : 128;
-    while (ncap < need) ncap *= 2;
+    size_t ncap = b->cap ? b->cap : 128u;
+    while (ncap < need) {
+        if (ncap > SIZE_MAX / 2u) {
+            ncap = need;
+            break;
+        }
+        ncap *= 2u;
+    }
     char *p = realloc(b->data, ncap);
     if (!p) return -1;
     b->data = p;
@@ -231,6 +238,15 @@ const char *qjson_str(const qjson_val_t *obj, const char *key) {
     return yyjson_get_str((yyjson_val *)v);
 }
 
+int qjson_opt_str(const qjson_val_t *obj, const char *key, const char **out) {
+    if (out) *out = NULL;
+    const qjson_val_t *v = qjson_get(obj, key);
+    if (!v || yyjson_is_null((yyjson_val *)v)) return 0;
+    if (!yyjson_is_str((yyjson_val *)v)) return -1;
+    if (out) *out = yyjson_get_str((yyjson_val *)v);
+    return 0;
+}
+
 int qjson_int64(const qjson_val_t *obj, const char *key, int64_t *out) {
     if (!out) return -1;
     yyjson_val *v = (yyjson_val *)qjson_get(obj, key);
@@ -262,4 +278,142 @@ int qjson_int64(const qjson_val_t *obj, const char *key, int64_t *out) {
         }
     }
     return -1;
+}
+
+/* --- Public string & safety helpers ------------------------------------------- */
+
+static int valid_utf8_no_ctrl(const uint8_t *s, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        uint8_t c = s[i];
+        if (c < 0x80u) {
+            if (c < 0x20u || c == 0x7Fu) return 0;
+            i += 1;
+        } else if ((c & 0xE0u) == 0xC0u) {
+            if (i + 1 >= len) return 0;
+            uint8_t c1 = s[i + 1];
+            if ((c1 & 0xC0u) != 0x80u) return 0;
+            uint32_t cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(c1 & 0x3Fu);
+            if (cp < 0x80u) return 0; /* overlong */
+            if (cp >= 0x80u && cp <= 0x9Fu) return 0; /* C1 control */
+            i += 2;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            if (i + 2 >= len) return 0;
+            uint8_t c1 = s[i + 1], c2 = s[i + 2];
+            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u) return 0;
+            uint32_t cp = ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)(c1 & 0x3Fu) << 6) | (uint32_t)(c2 & 0x3Fu);
+            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return 0;
+            i += 3;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            if (i + 3 >= len) return 0;
+            uint8_t c1 = s[i + 1], c2 = s[i + 2], c3 = s[i + 3];
+            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u || (c3 & 0xC0u) != 0x80u) return 0;
+            uint32_t cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)(c1 & 0x3Fu) << 12)
+                        | ((uint32_t)(c2 & 0x3Fu) << 6) | (uint32_t)(c3 & 0x3Fu);
+            if (cp < 0x10000u || cp > 0x10FFFFu) return 0;
+            i += 4;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int quaderno_decode_ssid(const char *raw, char *out, size_t out_cap) {
+    if (!raw || !out || out_cap == 0) return -1;
+    size_t slen = strlen(raw);
+    if (slen == 0 || (slen % 4) != 0) {
+        q_strlcpy(out, raw, out_cap);
+        return 0;
+    }
+    /* Strict ASCII Base64 alphabet check (no whitespace) */
+    for (size_t i = 0; i < slen; ++i) {
+        unsigned char c = (unsigned char)raw[i];
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+              || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=';
+        if (!ok) {
+            q_strlcpy(out, raw, out_cap);
+            return 0;
+        }
+    }
+    uint8_t *dec = NULL;
+    size_t dec_len = 0;
+    if (q_base64_decode(raw, &dec, &dec_len) != 0 || dec_len == 0) {
+        free(dec);
+        q_strlcpy(out, raw, out_cap);
+        return 0;
+    }
+    char *reenc = q_base64_encode(dec, dec_len);
+    int canonical = (reenc && strcmp(reenc, raw) == 0 && valid_utf8_no_ctrl(dec, dec_len));
+    free(reenc);
+    if (canonical) {
+        size_t take = dec_len < out_cap - 1 ? dec_len : out_cap - 1;
+        memcpy(out, dec, take);
+        out[take] = '\0';
+    } else {
+        q_strlcpy(out, raw, out_cap);
+    }
+    free(dec);
+    return 0;
+}
+
+int quaderno_safe_local_name(const char *name) {
+    if (!name || !name[0]) return 0;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return 0;
+    size_t len = strlen(name);
+    for (size_t i = 0; i < len; ++i) {
+        if (name[i] == '/' || name[i] == '\\') return 0;
+    }
+#if defined(_WIN32)
+    if (strchr(name, ':') != NULL) return 0;
+    if (name[len - 1] == ' ' || name[len - 1] == '.') return 0;
+    /* Trim trailing spaces/dots and extract stem before first '.' */
+    size_t end = len;
+    while (end > 0 && (name[end - 1] == ' ' || name[end - 1] == '.')) end--;
+    size_t stem_len = 0;
+    while (stem_len < end && name[stem_len] != '.') stem_len++;
+    if (stem_len >= 3 && stem_len <= 4) {
+        char low[5];
+        for (size_t i = 0; i < stem_len; ++i) {
+            unsigned char c = (unsigned char)name[i];
+            low[i] = (char)((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
+        }
+        low[stem_len] = '\0';
+        if (strcmp(low, "con") == 0 || strcmp(low, "prn") == 0
+            || strcmp(low, "aux") == 0 || strcmp(low, "nul") == 0)
+            return 0;
+        if (stem_len == 4 && low[3] >= '1' && low[3] <= '9'
+            && (memcmp(low, "com", 3) == 0 || memcmp(low, "lpt", 3) == 0))
+            return 0;
+    }
+#endif
+    return 1;
+}
+
+int quaderno_sanitize_terminal(const char *text, char *out, size_t out_cap) {
+    if (!text || !out || out_cap == 0) return -1;
+    qbuf_t b;
+    qbuf_init(&b);
+    const uint8_t *p = (const uint8_t *)text;
+    size_t len = strlen(text);
+    size_t i = 0;
+    while (i < len) {
+        uint8_t c = p[i];
+        if (c == '\n' || c == '\t') {
+            qbuf_append(&b, &c, 1);
+            i += 1;
+        } else if (c < 0x20u || c == 0x7Fu) {
+            qbuf_append_fmt(&b, "\\x%02x", (unsigned)c);
+            i += 1;
+        } else if (c == 0xC2u && i + 1 < len && p[i + 1] >= 0x80u && p[i + 1] <= 0x9Fu) {
+            qbuf_append_fmt(&b, "\\x%02x", (unsigned)p[i + 1]);
+            i += 2;
+        } else {
+            qbuf_append(&b, &c, 1);
+            i += 1;
+        }
+    }
+    q_strlcpy(out, b.data ? b.data : "", out_cap);
+    qbuf_free(&b);
+    return 0;
 }
