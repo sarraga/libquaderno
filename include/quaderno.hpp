@@ -387,8 +387,11 @@ inline std::string discover(quaderno_conn_mode_t mode = QUADERNO_CONN_AUTO,
     if (rc != 0) {
         quaderno_error_t e{};
         e.code = (rc < 0) ? static_cast<quaderno_err_t>(rc) : QUADERNO_ERR_UNREACHABLE;
-        std::strncpy(e.message, err_msg[0] ? err_msg : "device discovery failed",
-                     sizeof(e.message) - 1);
+        const char *msg = err_msg[0] ? err_msg : "device discovery failed";
+        size_t mlen = std::strlen(msg);
+        if (mlen >= sizeof(e.message)) mlen = sizeof(e.message) - 1;
+        std::memcpy(e.message, msg, mlen);
+        e.message[mlen] = '\0';
         throw_error(e);
     }
     return addr;

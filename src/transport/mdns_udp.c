@@ -713,7 +713,7 @@ static void browse_avahi(mdns_state_t *st, int timeout_ms, const char *serial_hi
         if (!name[0] || !host[0] || !addr[0]) continue;
         size_t hlen = strlen(host);
         while (hlen > 0 && host[hlen - 1] == '.') host[--hlen] = '\0';
-        char inst[260], inst_key[260];
+        char inst[392], inst_key[260];
         snprintf(inst, sizeof(inst), "%s.%s.%s", name, regtype, domain);
         norm_dns(inst, inst_key, sizeof(inst_key));
 
