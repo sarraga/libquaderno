@@ -196,7 +196,9 @@ jobs:
           fi
 
       - name: Build SwiftPM CQuaderno package
-        run: swift build
+        run: |
+          OPENSSL_ROOT=$(brew --prefix openssl@3)
+          swift build -Xcc "-I$OPENSSL_ROOT/include" -Xlinker "-L$OPENSSL_ROOT/lib"
 
   windows-msvc:
     name: Windows MSVC (${{ matrix.linkage }})

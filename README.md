@@ -7,7 +7,7 @@ Cross-platform C11 library (with an optional header-only C++17 RAII wrapper) for
 - **[Developer Guide (C11 & C++17)](docs/developer-guide.md)** — Architecture & security model, build integration (CMake, Make), pairing, discovery modes, error handling, streaming uploads/downloads, custom transports, and C11 / C++17 examples.
 - **[Full API Reference](docs/api-reference.md)** — Complete reference for `quaderno.h`, `quaderno_transport.h`, and `quaderno.hpp` (all error codes, structs, callbacks, ownership rules, and functions).
 - **[Swift Developer Guide](docs/swift-guide.md)** — SwiftPM `CQuaderno` setup, Homebrew OpenSSL flags, `QuadernoSession` actor usage, pinned-cert discovery, pairing, and Swift/C ARC safety rules.
-- **[macOS Finder Drive](macos/QuadernoDrive/README.md)** — `NSFileProviderReplicatedExtension` + menu-bar app using `CQuaderno`.
+- **[QuadernoDrive (macOS Finder Drive)](https://github.com/sarraga/QuadernoDrive)** — Separate macOS `NSFileProviderReplicatedExtension` + menu-bar app built on `CQuaderno`.
 
 ## Architecture
 
@@ -103,9 +103,9 @@ Consuming from a C/C++ project via `pkg-config`:
 cc -std=c11 app.c $(pkg-config --cflags --libs libquaderno) -o app
 ```
 
-### SwiftPM & macOS Finder Integration (`FileProvider`)
+### SwiftPM (`CQuaderno`)
 
-`libquaderno` ships a root [Package.swift](Package.swift) (`CQuaderno` product) and [include/module.modulemap](include/module.modulemap) for direct Swift import, plus a macOS `NSFileProviderReplicatedExtension` + menu-bar app project in [macos/QuadernoDrive/](macos/QuadernoDrive/README.md).
+`libquaderno` ships a root [Package.swift](Package.swift) (`CQuaderno` product) and [include/module.modulemap](include/module.modulemap) for direct Swift import. For a complete macOS Finder `FileProvider` + menu-bar app built on `CQuaderno`, see [sarraga/QuadernoDrive](https://github.com/sarraga/QuadernoDrive).
 
 ## Usage
 

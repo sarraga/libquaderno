@@ -1,9 +1,9 @@
 # Swift Developer Guide (`CQuaderno` & `QuadernoSession`)
 
-`libquaderno` exposes a pure C11 SwiftPM module (`CQuaderno`) with zero C++ runtime dependencies, plus a concurrency-safe Swift `actor` wrapper (`QuadernoSession`) in [macos/QuadernoDrive/Shared/QuadernoClient.swift](../macos/QuadernoDrive/Shared/QuadernoClient.swift).
+`libquaderno` exposes a pure C11 SwiftPM module (`CQuaderno`) with zero C++ runtime dependencies. A concurrency-safe Swift `actor` wrapper (`QuadernoSession`) and full macOS Finder integration live in the companion repository **[sarraga/QuadernoDrive](https://github.com/sarraga/QuadernoDrive)**.
 
 - For C11 / C++17 usage, see the [Developer Guide](developer-guide.md) and [Full API Reference](api-reference.md).
-- For building and signing the macOS Finder extension app (`QuadernoDrive.app` + `QuadernoFileProvider.appex`), see [macos/QuadernoDrive/README.md](../macos/QuadernoDrive/README.md).
+- For building and signing the macOS Finder extension app (`QuadernoDrive.app` + `QuadernoFileProvider.appex`), see [QuadernoDrive](https://github.com/sarraga/QuadernoDrive).
 
 ---
 
@@ -31,7 +31,7 @@ let package = Package(
     name: "MyQuadernoApp",
     platforms: [.macOS(.v13)],
     dependencies: [
-        .package(path: "../libquaderno"),
+        .package(url: "https://github.com/sarraga/libquaderno.git", branch: "main"),
     ],
     targets: [
         .executableTarget(
@@ -64,13 +64,13 @@ swift build \
   -Xlinker -L/usr/local/opt/openssl@3/lib
 ```
 
-For Xcode projects (such as `QuadernoDrive`), add those paths to `HEADER_SEARCH_PATHS` and `LIBRARY_SEARCH_PATHS` (see [macos/QuadernoDrive/project.yml](../macos/QuadernoDrive/project.yml)).
+For Xcode projects (such as `QuadernoDrive`), add those paths to `HEADER_SEARCH_PATHS` and `LIBRARY_SEARCH_PATHS` (see [QuadernoDrive `project.yml`](https://github.com/sarraga/QuadernoDrive/blob/main/project.yml)).
 
 ---
 
 ## 3. Using the `QuadernoSession` Actor
 
-`QuadernoSession` (in [QuadernoClient.swift](../macos/QuadernoDrive/Shared/QuadernoClient.swift)) wraps a single `quaderno_t` handle inside a Swift `actor`, providing:
+`QuadernoSession` (in [QuadernoDrive `Shared/QuadernoClient.swift`](https://github.com/sarraga/QuadernoDrive/blob/main/Shared/QuadernoClient.swift)) wraps a single `quaderno_t` handle inside a Swift `actor`, providing:
 - Serialized, `Sendable`-safe access to the underlying non-reentrant C handle.
 - Automatic `quaderno_free()` in `deinit` and `defer { quaderno_*_free(...) }` on every out-struct.
 - Structured Swift `QuadernoError` (conforming to `LocalizedError` and `Sendable`).
@@ -218,7 +218,7 @@ If you call `CQuaderno` C functions directly instead of using `QuadernoSession`,
 
 ## 7. `QuadernoSession` & Types Quick Reference
 
-Defined in [macos/QuadernoDrive/Shared/QuadernoClient.swift](../macos/QuadernoDrive/Shared/QuadernoClient.swift):
+Defined in [QuadernoDrive `Shared/QuadernoClient.swift`](https://github.com/sarraga/QuadernoDrive/blob/main/Shared/QuadernoClient.swift):
 
 ### Types
 

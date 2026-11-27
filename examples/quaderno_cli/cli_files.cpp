@@ -599,12 +599,27 @@ static SyncState load_sync_state(const fs::path &state_path) {
     return st;
 }
 
-static bool is_pristine_file(const fs::path &root, const SyncRecord &rec) {
-    fs::path p = safe_local_join(root, rec.path);
+static bool stat_regular_file(const fs::path &p, int64_t &size_out, int64_t &mtime_out) {
+#if defined(_WIN32)
+    struct _stat64 st{};
+    if (_stat64(p.string().c_str(), &st) != 0 || (st.st_mode & _S_IFMT) != _S_IFREG) return false;
+    size_out = static_cast<int64_t>(st.st_size);
+    mtime_out = static_cast<int64_t>(st.st_mtime);
+    return true;
+#else
     struct stat st{};
     if (lstat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
-    return static_cast<int64_t>(st.st_size) == rec.size
-        && static_cast<int64_t>(st.st_mtime) == rec.mtime;
+    size_out = static_cast<int64_t>(st.st_size);
+    mtime_out = static_cast<int64_t>(st.st_mtime);
+    return true;
+#endif
+}
+
+static bool is_pristine_file(const fs::path &root, const SyncRecord &rec) {
+    fs::path p = safe_local_join(root, rec.path);
+    int64_t fsz = 0, mtime = 0;
+    if (!stat_regular_file(p, fsz, mtime)) return false;
+    return fsz == rec.size && mtime == rec.mtime;
 }
 
 int cmd_sync(quaderno::Device &dev, const CmdArgs &args) {
@@ -692,10 +707,9 @@ int cmd_sync(quaderno::Device &dev, const CmdArgs &args) {
                 std::error_code ec;
                 fs::remove(safe_local_join(root, it->second.path), ec);
             }
-            struct stat st{};
-            lstat(target.c_str(), &st);
-            state.entries[e.id] = {rel, e.revision, n,
-                                   static_cast<int64_t>(st.st_mtime)};
+            int64_t fsz = 0, mtime = 0;
+            (void)stat_regular_file(target, fsz, mtime);
+            state.entries[e.id] = {rel, e.revision, n, mtime};
             save_sync_state(state_path, state);
         }
     }

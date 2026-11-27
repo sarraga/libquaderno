@@ -16,7 +16,7 @@ ifeq ($(UNAME_S),Darwin)
     PLATFORM_LIBS += -framework IOKit -framework CoreFoundation
 else
     USB_SRC := src/platform/usb_linux.c
-    PLATFORM_CFLAGS += -D_POSIX_C_SOURCE=200809L
+    PLATFORM_CFLAGS += -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE
 endif
 
 SRCS := \
