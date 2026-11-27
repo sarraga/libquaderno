@@ -140,6 +140,24 @@ quaderno_err_t qhttp_reg_call_ex(quaderno_transport_t *transport, const char *ad
                                  const char *json_body, qhttp_resp_t *resp_out,
                                  quaderno_error_t *err);
 
+/* --- Discovery timing defaults (milliseconds) --------------------------------- */
+
+#define Q_USB_SWITCH_TIMEOUT_MS    15000 /* CDC-ACM -> CDC-ECM/RNDIS switch & bring-up budget */
+#define Q_USB_WAKE_TIMEOUT_MS       5000 /* Link-ready budget when already in PID 0x1657 */
+#define Q_USB_SWITCH_RESEND_MS      3000 /* Interval between serial mode-switch retries */
+#define Q_USB_PROBE_TIMEOUT_MS      1500 /* Per-attempt TCP probe timeout on port 8443 */
+#define Q_USB_POLL_INTERVAL_MS       500 /* Poll sleep interval while waiting on USB link */
+#define Q_MDNS_DISCOVER_TIMEOUT_MS  5000 /* Default Wi-Fi mDNS discovery budget */
+#define Q_WIFI_PROBE_TIMEOUT_MS     1000 /* Cached Wi-Fi IP TLS/TCP reachability probe */
+#define Q_WIFI_SERIAL_TIMEOUT_MS    1500 /* Cached Wi-Fi HTTP :8080 serial fetch timeout */
+
+static inline int q_usb_answer_budget_ms(int switched, int timeout_ms) {
+    if (switched) return timeout_ms > 0 ? timeout_ms : Q_USB_SWITCH_TIMEOUT_MS;
+    return (timeout_ms > 0 && timeout_ms < Q_USB_WAKE_TIMEOUT_MS)
+        ? timeout_ms
+        : Q_USB_WAKE_TIMEOUT_MS;
+}
+
 /* TLS 1.2+ certificate pin probe and TCP reachability probe on port 8443. */
 int q_probe_tcp(const char *addr, uint16_t port, int timeout_ms);
 int q_probe_tls_pin(const char *addr, const uint8_t *pinned_der, size_t pinned_len, int timeout_ms);

@@ -120,7 +120,7 @@ static int find_rndis_addr(const char *ip, char *addr_out, size_t addr_cap) {
         if (a->OperStatus != IfOperStatusUp) continue;
         char scoped[128];
         snprintf(scoped, sizeof(scoped), "%s%%%lu", ip, (unsigned long)a->Ipv6IfIndex);
-        if (q_probe_tcp(scoped, QUADERNO_HTTPS_PORT, 1500)) {
+        if (q_probe_tcp(scoped, QUADERNO_HTTPS_PORT, Q_USB_PROBE_TIMEOUT_MS)) {
             q_strlcpy(addr_out, scoped, addr_cap);
             found = 0;
             break;
@@ -156,19 +156,17 @@ static int usb_win32_discover(void *ctx, const char *serial_hint,
         return QUADERNO_ERR_DEVICE_NOT_FOUND;
     }
 
-    int budget = switched
-        ? (timeout_ms > 0 ? timeout_ms : 15000)
-        : ((timeout_ms > 0 && timeout_ms < 5000) ? timeout_ms : 5000);
+    int budget = q_usb_answer_budget_ms(switched, timeout_ms);
     int64_t deadline = q_now_ms() + budget;
-    int64_t next_switch = q_now_ms() + 3000;
+    int64_t next_switch = q_now_ms() + Q_USB_SWITCH_RESEND_MS;
     while (q_now_ms() < deadline) {
         if (find_rndis_addr(ip, addr_out, addr_cap) == 0) return 0;
         if (q_now_ms() >= next_switch
             && find_serial_com_port(serial, com, sizeof(com), serial, sizeof(serial)) == 0) {
             switch_com_rndis(com);
-            next_switch = q_now_ms() + 3000;
+            next_switch = q_now_ms() + Q_USB_SWITCH_RESEND_MS;
         }
-        q_sleep_ms(500);
+        q_sleep_ms(Q_USB_POLL_INTERVAL_MS);
     }
     q_strlcpy(err_out, "QUADERNO did not answer over RNDIS on port 8443", err_cap);
     return QUADERNO_ERR_UNREACHABLE;

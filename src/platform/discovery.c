@@ -108,11 +108,12 @@ static int try_cached_wifi(const char *cached_addr, const char *serial_hint,
                            const uint8_t *pinned_der, size_t pinned_len) {
     if (!cached_addr || !quaderno_is_wifi_addr(cached_addr)) return 0;
     if (pinned_der && pinned_len > 0) {
-        return q_probe_tls_pin(cached_addr, pinned_der, pinned_len, 1000);
+        return q_probe_tls_pin(cached_addr, pinned_der, pinned_len, Q_WIFI_PROBE_TIMEOUT_MS);
     }
-    if (!q_probe_tcp(cached_addr, QUADERNO_HTTPS_PORT, 1000)) return 0;
+    if (!q_probe_tcp(cached_addr, QUADERNO_HTTPS_PORT, Q_WIFI_PROBE_TIMEOUT_MS)) return 0;
     char serial[64] = { 0 };
-    if (q_mdns_fetch_serial(cached_addr, QUADERNO_HTTP_PORT, 1500, serial, sizeof(serial)) != 0)
+    if (q_mdns_fetch_serial(cached_addr, QUADERNO_HTTP_PORT, Q_WIFI_SERIAL_TIMEOUT_MS,
+                            serial, sizeof(serial)) != 0)
         return 0;
     if (serial_hint && serial_hint[0]) {
         return serial[0] && strcmp(serial, serial_hint) == 0;
@@ -129,7 +130,7 @@ static int discover_wifi(const quaderno_discover_opts_t *opts,
         q_strlcpy(addr_out, opts->cached_wifi_addr, addr_cap);
         return 0;
     }
-    int timeout_ms = opts->timeout_ms > 0 ? opts->timeout_ms : 5000;
+    int timeout_ms = opts->timeout_ms > 0 ? opts->timeout_ms : Q_MDNS_DISCOVER_TIMEOUT_MS;
     return q_mdns_discover_ex(opts->serial_hint, opts->pinned_cert_der, opts->pinned_cert_len,
                               addr_out, addr_cap, timeout_ms, err_out, err_cap);
 }
@@ -140,7 +141,7 @@ static int discover_usb(const quaderno_discover_opts_t *opts,
     quaderno_discovery_t *u = quaderno_discovery_usb_new();
     if (!u) return QUADERNO_ERR_DEVICE_NOT_FOUND;
     int rc = u->discover(u->ctx, opts->serial_hint, addr_out, addr_cap,
-                         opts->timeout_ms > 0 ? opts->timeout_ms : 15000,
+                         opts->timeout_ms > 0 ? opts->timeout_ms : Q_USB_SWITCH_TIMEOUT_MS,
                          err_out, err_cap);
     u->destroy(u->ctx);
     return rc;

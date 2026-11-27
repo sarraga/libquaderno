@@ -202,9 +202,9 @@ static int wait_mac_serial_exit(const char *serial, int budget_ms,
                     snprintf(err_out, err_cap, "no permission to open %s", cur.tty);
                 return QUADERNO_ERR_UNREACHABLE;
             }
-            next_send = now + 3000;
+            next_send = now + Q_USB_SWITCH_RESEND_MS;
         }
-        q_sleep_ms(500);
+        q_sleep_ms(Q_USB_POLL_INTERVAL_MS);
     }
 }
 
@@ -244,7 +244,7 @@ static int wait_mac_network_ready(const char *serial, const char *ip, int switch
             if (cur.pid == (int)QUADERNO_USB_PID_ETHERNET && cur.iface[0]) {
                 char scoped[160];
                 snprintf(scoped, sizeof(scoped), "%s%%%s", ip, cur.iface);
-                if (q_probe_tcp(scoped, QUADERNO_HTTPS_PORT, 1500)) {
+                if (q_probe_tcp(scoped, QUADERNO_HTTPS_PORT, Q_USB_PROBE_TIMEOUT_MS)) {
                     q_strlcpy(addr_out, scoped, addr_cap);
                     return 0;
                 }
@@ -255,7 +255,7 @@ static int wait_mac_network_ready(const char *serial, const char *ip, int switch
             q_strlcpy(err_out, "the QUADERNO was disconnected from USB", err_cap);
             return QUADERNO_ERR_DEVICE_NOT_FOUND;
         }
-        q_sleep_ms(500);
+        q_sleep_ms(Q_USB_POLL_INTERVAL_MS);
     }
 }
 
@@ -292,15 +292,13 @@ static int usb_macos_discover(void *ctx, const char *serial_hint,
     }
 
     int switched = (dev.pid == (int)QUADERNO_USB_PID_SERIAL);
-    int switch_budget = timeout_ms > 0 ? timeout_ms : 15000;
+    int switch_budget = timeout_ms > 0 ? timeout_ms : Q_USB_SWITCH_TIMEOUT_MS;
     if (switched) {
         rc = wait_mac_serial_exit(dev.serial, switch_budget, err_out, err_cap);
         if (rc != 0) return rc;
     }
 
-    int answer_budget = switched
-        ? switch_budget
-        : ((timeout_ms > 0 && timeout_ms < 5000) ? timeout_ms : 5000);
+    int answer_budget = q_usb_answer_budget_ms(switched, timeout_ms);
     return wait_mac_network_ready(dev.serial, ip, switched, answer_budget,
                                   addr_out, addr_cap, err_out, err_cap);
 }
