@@ -24,6 +24,7 @@ let package = Package(
             path: ".",
             exclude: [
                 ".github",
+                "CHANGELOG.md",
                 "CMakeLists.txt",
                 "LICENSE",
                 "Makefile",
@@ -46,6 +47,7 @@ let package = Package(
                 "src/transport",
                 "src/platform/discovery.c",
                 "src/platform/paths.c",
+                "src/platform/usb_common.c",
                 platformUSBSource,
             ],
             publicHeadersPath: "include",

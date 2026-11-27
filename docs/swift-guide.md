@@ -223,7 +223,7 @@ Defined in [QuadernoDrive `Shared/QuadernoClient.swift`](https://github.com/sarr
 ### Types
 
 - `QuadernoConnMode`: `.auto`, `.usb`, `.mdns`, `.direct`
-- `QuadernoErrorCode`: `.ok`, `.invalidArg`, `.noMem`, `.io`, `.unreachable`, `.cert`, `.auth`, `.pairing`, `.wrongPin`, `.http`, `.notFound`, `.locked`, `.storageFull`, `.protocolError`, `.crypto`, `.notPaired`, `.serialMode`, `.deviceNotFound`
+- `QuadernoErrorCode`: `.ok`, `.invalidArg`, `.noMem`, `.io`, `.unreachable`, `.cert`, `.auth`, `.pairing`, `.wrongPin`, `.http`, `.notFound`, `.locked`, `.storageFull`, `.protocolError`, `.crypto`, `.notPaired`, `.serialMode`, `.deviceNotFound`, `.exists`, `.wifiOff`, `.bufferTooSmall`
 - `QuadernoError`: `code: QuadernoErrorCode`, `httpStatus: Int`, `deviceCode: String`, `message: String`
 - `QuadernoEntry`: `id`, `name`, `path`, `type`, `parentId`, `extId`, `title`, `author`, `documentType`, `revision`, `fileHash`, `createdDate`, `modifiedDate`, `readingDate`, `fileSize`, `totalPages`, `currentPage`, plus `isFolder`, `isDocument`, `createdAt`, `modifiedAt`
 - `QuadernoBattery`: `level: Int`, `status: String`, `plugged: String`

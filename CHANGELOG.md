@@ -5,6 +5,46 @@ All notable changes to `libquaderno` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-11-27
+
+Major architectural, correctness, and ABI cleanup (`SOVERSION 2`).
+
+### Breaking Changes
+- **Typed C ABI & extensible option structs (`quaderno.h`, `quaderno_transport.h`)**:
+  - Added `struct_size` + initializer functions (`quaderno_options_init()`, `quaderno_discover_opts_init()`, `quaderno_search_opts_init()`, `quaderno_wifi_config_init()`) for binary-compatible struct evolution.
+  - Added `quaderno_transport_rc_t` (`QUADERNO_TRANSPORT_OK`, `QUADERNO_TRANSPORT_ERR`, `QUADERNO_TRANSPORT_ERR_CERT_PIN`) for `quaderno_transport_t::connect`.
+  - Moved `quaderno_err_t` / `quaderno_error_t` to `quaderno_transport.h`, added `QUADERNO_ERR_EXISTS` (`-18`, firmware `40007`), `QUADERNO_ERR_WIFI_OFF` (`-19`, firmware `40304`), and `QUADERNO_ERR_BUFFER_TOO_SMALL` (`-20`).
+  - Unified return types of `quaderno_discover_ex()`, `quaderno_discovery_t::discover`, `quaderno_ipv6_from_serial()`, `quaderno_decode_ssid()`, and `quaderno_sanitize_terminal()` to `quaderno_err_t`; removed error-erasing `quaderno_discover_addr()`.
+  - Added `quaderno_tristate_t` (`DEFAULT`/`TRUE`/`FALSE`) for `quaderno_wifi_config_t::{dhcp,proxy}`, replaced raw `"ok"`/`"ng"` strings in `quaderno_firmware_precheck_t` with `battery_ok` / `image_file_ok` booleans, and normalized the firmware `"portlait"` typo to `"portrait"` in `quaderno_viewing_t::orientation`.
+  - Made `opts->transport` and `opts->discovery` ownership uniform across `quaderno_new()`, `quaderno_connect()`, and `quaderno_pair()` (always consumed and destroyed, even on error).
+  - Enforced the session authentication invariant: authenticated API calls on an unauthenticated `quaderno_new()` handle now fail immediately with `QUADERNO_ERR_AUTH` instead of sending unauthenticated requests.
+- **C++17 exception hierarchy (`quaderno.hpp`)**:
+  - Made `NotFoundError`, `ExistsError`, `WifiOffError`, `LockedError`, and `StorageFullError` inherit from `RequestError` (Liskov-substitutable HTTP domain errors); added `InvalidArgError`, `IoError`, `CryptoError`, and `BufferTooSmallError`.
+  - Updated `quaderno::FirmwarePrecheck` to `bool battery_ok, image_file_ok`, added typed `EntryType` / `Entry::kind`, and made `quaderno::sanitize_terminal()` fail closed (escaping embedded NULs and growing buffers dynamically).
+- **Unambiguous `qd put` syntax**:
+  - `qd put [-r] [-d DEST] LOCAL...` now always treats positional arguments as local source paths and `-d` as the remote destination (eliminating filesystem-dependent syntax ambiguity), while retaining upfront local validation and actionable `-d` / `did you mean:` diagnostics when a remote folder is accidentally passed as a trailing positional argument.
+
+### Fixed
+- **Safe HTTP keep-alive retry policy (`src/core/http.c`, `src/core/client.c`)**:
+  - Never retry streaming downloads after any body byte has been delivered to the caller callback (eliminating silent data duplication on mid-stream disconnect).
+  - Distinguish write-callback aborts (`QUADERNO_ERR_IO`, never retried) from transport errors (`QUADERNO_ERR_UNREACHABLE`).
+  - Never retry non-idempotent `POST` requests on stale keep-alive socket drops.
+- **Transport LSP fixes (`src/core/pairing.c`, `src/core/client.c`)**:
+  - `quaderno_pair()` now always runs post-pairing HTTPS + certificate-pin verification through the injected `opts->transport` (fixing a bug where `qd -v pair` and custom transports skipped verification).
+  - `quaderno_device_info()` and `quaderno_serial_number()` now route `:8080` requests through `dev->transport` instead of bypassing to raw OpenSSL.
+- **Fixed-buffer truncation**: `quaderno_api_version()`, `quaderno_serial_number()`, `quaderno_mac_address()`, `quaderno_get_config()`, `quaderno_norm_remote_path()`, `quaderno_decode_ssid()`, and `quaderno_sanitize_terminal()` now return `QUADERNO_ERR_BUFFER_TOO_SMALL` instead of silently truncating; `quaderno.hpp` retries with dynamic growth.
+- **Command-aware `-v` flag parsing (`examples/quaderno_cli/cli_core.cpp`)**: fixed `qd mkdir -p -v Foo` (previously misparsed `-v` as `-p`'s value).
+- **O(N) folder pagination deduplication (`src/core/api_docs.c`)**: replaced O(N²) linear duplicate scan with an open-addressed FNV-1a hash set.
+
+### Changed
+- **Modular decomposition**:
+  - Encapsulated `struct quaderno_session` privately inside `src/core/client.c` behind `session_internal.h`, and decoupled `src/core/http.c` from session/auth logic.
+  - Split `src/core/api.c` into `api_transfer.c`, `api_docs.c`, `api_viewer.c`, and `api_system.c`.
+  - Consolidated the USB discovery state machine and POSIX `termios` mode switch into `src/platform/usb_common.c`, reducing OS USB backends (`usb_macos.c`, `usb_linux.c`, `usb_bsd.c`, `usb_win32.c`) to minimal enumeration drivers.
+  - Split `src/transport/mdns_udp.c` into `mdns_discover.c`, `mdns_platform.c`, and `mdns_udp.c`, and wired `opts->discovery` injection into `quaderno_discover_ex()` and `quaderno_new()`.
+  - Exported `quaderno_norm_remote_path()` as the single source of truth for `Document/` path normalization across C, C++, and `qd`.
+  - Split `examples/quaderno_cli/main.cpp` into `cli_core.cpp` + lean `main.cpp` (removing the `QUADERNO_CLI_NO_MAIN` build hack).
+
 ## [1.0.2] - 2026-11-27
 
 ### Fixed

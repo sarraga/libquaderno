@@ -90,15 +90,13 @@ int cmd_pair(const GlobalOpts &g, const CmdArgs &args) {
 
     std::string addr_s, cfg_s;
     quaderno_options_t opts = make_session_opts(g, addr_s, cfg_s);
-    std::unique_ptr<quaderno_transport_t, void (*)(quaderno_transport_t *)> vtr(
-        nullptr, [](quaderno_transport_t *t) { if (t) t->destroy(t->ctx); });
     if (is_verbose()) {
         std::string dir = cfg_s.empty() ? quaderno::default_config_dir() : cfg_s;
         vlog("pairing (mode: " + std::string(conn_mode_name(opts.conn_mode))
              + ", config: " + (dir.empty() ? "(none)" : dir)
              + (force ? ", force: yes" : "") + ")");
-        vtr.reset(make_verbose_transport(quaderno_transport_openssl_new()));
-        opts.transport = vtr.get();
+        /* quaderno::pair() takes ownership of opts.transport (including on error). */
+        opts.transport = make_verbose_transport(quaderno_transport_openssl_new());
     }
 
     auto provider = [&pin_file]() -> std::optional<std::string> {
@@ -165,6 +163,7 @@ int cmd_complete(const CmdArgs &args) {
         if (target.empty()) return EXIT_OK;
 
         quaderno_options_t opts{};
+        quaderno_options_init(&opts);
         opts.addr = target.c_str();
         opts.conn_mode = QUADERNO_CONN_DIRECT;
         opts.config_dir = config_dir.empty() ? nullptr : config_dir.c_str();
@@ -224,9 +223,10 @@ int cmd_info(quaderno::Device &dev, const CmdArgs &args) {
     quaderno::WifiAp wifi{};
     try {
         wifi = dev.wifi_state();
-    } catch (const quaderno::Error &e) {
-        if (e.device_code == "40304") wifi.state = "off";
-        else wifi.state = "unavailable";
+    } catch (const quaderno::WifiOffError &) {
+        wifi.state = "off";
+    } catch (const quaderno::Error &) {
+        wifi.state = "unavailable";
     }
     std::string owner = "?";
     try { owner = dev.get_config("owner"); } catch (const quaderno::Error &) {}
@@ -447,12 +447,8 @@ int cmd_wifi(quaderno::Device &dev, const CmdArgs &args) {
             auto ap = dev.wifi_state();
             std::cout << tty_safe("state=" + ap.state + " ssid=" + ap.ssid
                                   + " band=" + ap.frequency_band + " rssi=" + ap.rssi_level) << "\n";
-        } catch (const quaderno::Error &e) {
-            if (e.device_code == "40304") {
-                std::cout << "state=off\n";
-            } else {
-                throw;
-            }
+        } catch (const quaderno::WifiOffError &) {
+            std::cout << "state=off\n";
         }
     } else if (act == "on" || act == "off") {
         dev.set_config("wifi", act);
@@ -483,6 +479,7 @@ int cmd_wifi(quaderno::Device &dev, const CmdArgs &args) {
             ~SecretGuard() { wipe_string(s); }
         } guard{secret};
         quaderno_wifi_config_t cfg{};
+        quaderno_wifi_config_init(&cfg);
         cfg.ssid = ssid.c_str();
         cfg.security = sec.c_str();
         cfg.passwd = secret.empty() ? nullptr : secret.c_str();
@@ -515,7 +512,8 @@ int cmd_firmware(quaderno::Device &dev, const CmdArgs &args) {
     const std::string &act = args[0];
     if (act == "precheck") {
         auto pre = dev.firmware_precheck();
-        std::cout << "battery: " << pre.battery << "\nimage_file: " << pre.image_file << "\n";
+        std::cout << "battery: " << (pre.battery_ok ? "ok" : "ng")
+                  << "\nimage_file: " << (pre.image_file_ok ? "ok" : "ng") << "\n";
     } else if (act == "upload") {
         if (args.size() != 2) throw UsageError("firmware upload: PKG path required");
         auto res = dev.upload_firmware(args[1]);

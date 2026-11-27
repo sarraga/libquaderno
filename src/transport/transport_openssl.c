@@ -314,11 +314,12 @@ static int verify_pinned_cert(SSL *ssl, const uint8_t *pinned_der, size_t pinned
     return match ? 0 : -2;
 }
 
-static int ossl_connect(void *vctx, const char *host, uint16_t port, int use_tls,
-                        const uint8_t *pinned_der, size_t pinned_len, int timeout_ms) {
+static quaderno_transport_rc_t ossl_connect(void *vctx, const char *host, uint16_t port,
+                                            int use_tls, const uint8_t *pinned_der,
+                                            size_t pinned_len, int timeout_ms) {
     openssl_ctx_t *c = (openssl_ctx_t *)vctx;
     ossl_close(c);
-    if (!host || !host[0]) return -1;
+    if (!host || !host[0]) return QUADERNO_TRANSPORT_ERR;
 
 #if defined(_WIN32)
     static int wsa_ready = 0;
@@ -329,18 +330,18 @@ static int ossl_connect(void *vctx, const char *host, uint16_t port, int use_tls
 #endif
 
     c->fd = dial_tcp(host, port, timeout_ms);
-    if (c->fd == QSOCK_INVALID) return -1;
-    if (!use_tls) return 0;
+    if (c->fd == QSOCK_INVALID) return QUADERNO_TRANSPORT_ERR;
+    if (!use_tls) return QUADERNO_TRANSPORT_OK;
 
     if (setup_tls_session(c) != 0) {
         ossl_close(c);
-        return -1;
+        return QUADERNO_TRANSPORT_ERR;
     }
     if (pinned_der && pinned_len > 0 && verify_pinned_cert(c->ssl, pinned_der, pinned_len) != 0) {
         ossl_close(c);
-        return -2;
+        return QUADERNO_TRANSPORT_ERR_CERT_PIN;
     }
-    return 0;
+    return QUADERNO_TRANSPORT_OK;
 }
 
 static quaderno_ssize_t ossl_send(void *vctx, const void *buf, size_t len) {
@@ -402,7 +403,8 @@ int q_probe_tcp(const char *addr, uint16_t port, int timeout_ms) {
     if (!addr || !addr[0]) return 0;
     quaderno_transport_t *t = quaderno_transport_openssl_new();
     if (!t) return 0;
-    int ok = (t->connect(t->ctx, addr, port, 0, NULL, 0, timeout_ms > 0 ? timeout_ms : 1500) == 0);
+    int ok = (t->connect(t->ctx, addr, port, 0, NULL, 0,
+                         timeout_ms > 0 ? timeout_ms : 1500) == QUADERNO_TRANSPORT_OK);
     t->destroy(t->ctx);
     return ok;
 }
@@ -412,7 +414,8 @@ int q_probe_tls_pin(const char *addr, const uint8_t *pinned_der, size_t pinned_l
     quaderno_transport_t *t = quaderno_transport_openssl_new();
     if (!t) return 0;
     int ok = (t->connect(t->ctx, addr, QUADERNO_HTTPS_PORT, 1,
-                         pinned_der, pinned_len, timeout_ms > 0 ? timeout_ms : 2000) == 0);
+                         pinned_der, pinned_len,
+                         timeout_ms > 0 ? timeout_ms : 2000) == QUADERNO_TRANSPORT_OK);
     t->destroy(t->ctx);
     return ok;
 }

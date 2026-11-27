@@ -60,9 +60,8 @@ $ qd ls -l
 ### Upload, download, search, and mirror folders
 
 ```bash
-# Upload a PDF into an existing folder (or pass the destination folder as the last argument)
+# Upload a PDF into an existing folder (or pass -d FOLDER/newname.pdf to rename)
 qd put -d Books/Papers article.pdf
-qd put article.pdf Books/Papers
 
 # Upload an entire local directory of PDFs
 qd put -r -d Books ~/Papers
@@ -146,6 +145,7 @@ Shell tab completion with **live device path completion** is included for **zsh*
 
 int main() {
     quaderno_options_t opts{};
+    quaderno_options_init(&opts);
     opts.conn_mode = QUADERNO_CONN_AUTO; // USB first, then Wi-Fi
     quaderno::Device dev(opts);
 
@@ -165,7 +165,9 @@ int main() {
 #include <stdio.h>
 
 int main(void) {
-    quaderno_options_t opts = { .conn_mode = QUADERNO_CONN_AUTO };
+    quaderno_options_t opts;
+    quaderno_options_init(&opts);
+    opts.conn_mode = QUADERNO_CONN_AUTO;
     quaderno_error_t err;
     quaderno_t *dev = quaderno_connect(&opts, &err);
     if (!dev) {
@@ -230,7 +232,7 @@ make test     # builds and runs offline C11 and C++17 unit tests
 
 ### Install & Linux distro packaging
 
-`CMakeLists.txt` supports `GNUInstallDirs`, `DESTDIR`, `SOVERSION 1` with `-fvisibility=hidden` (exporting only `quaderno_*`), `pkg-config` (`libquaderno.pc`), and CMake config packages (`find_package(libquaderno CONFIG)` -> `libquaderno::quaderno`):
+`CMakeLists.txt` supports `GNUInstallDirs`, `DESTDIR`, `SOVERSION 2` with `-fvisibility=hidden` (exporting only `quaderno_*`), `pkg-config` (`libquaderno.pc`), and CMake config packages (`find_package(libquaderno CONFIG)` -> `libquaderno::quaderno`):
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \

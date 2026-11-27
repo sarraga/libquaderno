@@ -1,12 +1,103 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * client.c — Session handle lifecycle, authentication, pre-auth info, and cleanup.
+ * client.c — Session handle lifecycle (private struct quaderno_session),
+ * option struct initializers, authentication, safe HTTP retry/re-auth policy,
+ * pre-auth info (routed through dev->transport), and memory cleanup helpers.
  */
 
-#include "internal.h"
+#include "session_internal.h"
 
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Private session representation — visible ONLY inside client.c. */
+struct quaderno_session {
+    char                 *addr;
+    char                 *config_dir;
+    char                 *client_id;
+    char                 *private_key_pem;
+    uint8_t              *pinned_cert_der;
+    size_t                pinned_cert_len;
+    char                 *cookie;         /* "Credentials=..." value */
+    int                   timeout_ms;
+    int                   connected;
+    int                   authenticated;
+    int                   explicit_addr;
+    int                   used_cached_wifi;
+    quaderno_conn_mode_t  conn_mode;
+    quaderno_transport_t *transport;
+    quaderno_error_t      last_error;
+};
+
+/* --- Extensible option struct initializers & reader --------------------------- */
+
+void quaderno_options_init(quaderno_options_t *opts) {
+    if (!opts) return;
+    memset(opts, 0, sizeof(*opts));
+    opts->struct_size = sizeof(*opts);
+}
+
+void quaderno_search_opts_init(quaderno_search_opts_t *opts) {
+    if (!opts) return;
+    memset(opts, 0, sizeof(*opts));
+    opts->struct_size = sizeof(*opts);
+}
+
+void quaderno_wifi_config_init(quaderno_wifi_config_t *cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->struct_size = sizeof(*cfg);
+}
+
+quaderno_err_t q_read_extensible_opts(const void *src, size_t src_size_field,
+                                      void *dst, size_t dst_size) {
+    memset(dst, 0, dst_size);
+    if (!src) return QUADERNO_OK;
+    size_t n = (src_size_field == 0) ? dst_size : src_size_field;
+    if (n < sizeof(size_t) || n > dst_size)
+        return QUADERNO_ERR_INVALID_ARG;
+    memcpy(dst, src, n);
+    return QUADERNO_OK;
+}
+
+/* --- Internal error/copy helpers exposed via session_internal.h --------------- */
+
+quaderno_err_t q_session_set_error(quaderno_t *dev, quaderno_err_t code, int http_status,
+                                   const char *device_code, const char *fmt, ...) {
+    if (!dev) return code;
+    dev->last_error.code = code;
+    dev->last_error.http_status = http_status;
+    q_strlcpy(dev->last_error.device_code, device_code ? device_code : "",
+              sizeof(dev->last_error.device_code));
+    if (fmt) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(dev->last_error.message, sizeof(dev->last_error.message), fmt, ap);
+        va_end(ap);
+    } else {
+        dev->last_error.message[0] = '\0';
+    }
+    return code;
+}
+
+void q_session_save_error(const quaderno_t *dev, quaderno_error_t *saved_out) {
+    if (dev && saved_out) *saved_out = dev->last_error;
+}
+
+void q_session_restore_error(quaderno_t *dev, const quaderno_error_t *saved) {
+    if (dev && saved) dev->last_error = *saved;
+}
+
+quaderno_err_t q_session_copy_out(quaderno_t *dev, const char *src, char *out, size_t out_cap) {
+    quaderno_err_t rc = q_copy_cstr(src, out, out_cap);
+    if (rc == QUADERNO_ERR_BUFFER_TOO_SMALL)
+        return q_session_set_error(dev, rc, 0, NULL, "output buffer too small");
+    return rc;
+}
+
+/* --- Session construction & teardown ------------------------------------------ */
 
 static char *strip_brackets(const char *s) {
     if (!s) return NULL;
@@ -22,8 +113,8 @@ static char *strip_brackets(const char *s) {
 static quaderno_err_t init_config_dir(quaderno_t *dev, const quaderno_options_t *opts,
                                       quaderno_error_t *err) {
     char *def_dir = NULL;
-    const char *dir = (opts && opts->config_dir) ? opts->config_dir
-                                                 : (def_dir = quaderno_default_config_dir());
+    const char *dir = opts->config_dir ? opts->config_dir
+                                       : (def_dir = quaderno_default_config_dir());
     if (dir && dir[0]) {
         dev->config_dir = q_strdup(dir);
         free(def_dir);
@@ -39,8 +130,8 @@ static quaderno_err_t load_disk_creds_if_needed(const quaderno_t *dev,
                                                 const quaderno_options_t *opts,
                                                 q_creds_t *loaded, quaderno_error_t *err) {
     memset(loaded, 0, sizeof(*loaded));
-    int has_explicit_pair = (opts && opts->client_id && opts->private_key_pem);
-    int has_partial_id = (opts && opts->client_id && !opts->private_key_pem);
+    int has_explicit_pair = (opts->client_id && opts->private_key_pem);
+    int has_partial_id = (opts->client_id && !opts->private_key_pem);
     if (has_explicit_pair || has_partial_id || !dev->config_dir || !q_creds_exists(dev->config_dir))
         return QUADERNO_OK;
 
@@ -55,9 +146,9 @@ static quaderno_err_t load_disk_creds_if_needed(const quaderno_t *dev,
 
 static quaderno_err_t apply_session_creds(quaderno_t *dev, const quaderno_options_t *opts,
                                           q_creds_t *loaded, quaderno_error_t *err) {
-    const char *cid_src = (opts && opts->client_id) ? opts->client_id : loaded->client_id;
-    const char *key_src = (opts && opts->private_key_pem) ? opts->private_key_pem
-                                                          : loaded->private_key_pem;
+    const char *cid_src = opts->client_id ? opts->client_id : loaded->client_id;
+    const char *key_src = opts->private_key_pem ? opts->private_key_pem
+                                                : loaded->private_key_pem;
     if (cid_src) {
         dev->client_id = q_strdup(cid_src);
         if (!dev->client_id)
@@ -68,10 +159,9 @@ static quaderno_err_t apply_session_creds(quaderno_t *dev, const quaderno_option
         if (!dev->private_key_pem)
             return q_err_set(err, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
     }
-    if (opts && opts->pinned_cert_der && opts->pinned_cert_len > 0) {
+    if (opts->pinned_cert_der && opts->pinned_cert_len > 0) {
         dev->pinned_cert_der = malloc(opts->pinned_cert_len);
         if (!dev->pinned_cert_der) {
-            /* Never fail open without the requested certificate pin */
             return q_err_set(err, QUADERNO_ERR_NOMEM, 0, NULL,
                              "out of memory allocating certificate pin");
         }
@@ -87,7 +177,7 @@ static quaderno_err_t apply_session_creds(quaderno_t *dev, const quaderno_option
 
 static quaderno_err_t resolve_session_addr(quaderno_t *dev, const quaderno_options_t *opts,
                                            const char *loaded_serial, quaderno_error_t *err) {
-    if (opts && opts->addr && opts->addr[0]) {
+    if (opts->addr && opts->addr[0]) {
         dev->addr = strip_brackets(opts->addr);
         dev->explicit_addr = 1;
         return dev->addr ? QUADERNO_OK : q_err_set(err, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
@@ -98,20 +188,21 @@ static quaderno_err_t resolve_session_addr(quaderno_t *dev, const quaderno_optio
     char cached_wifi[128] = { 0 };
     int has_cached = (dev->config_dir
                       && q_creds_load_wifi_addr(dev->config_dir, cached_wifi, sizeof(cached_wifi)) == 0);
+
     quaderno_discover_opts_t dopts;
-    memset(&dopts, 0, sizeof(dopts));
+    quaderno_discover_opts_init(&dopts);
     dopts.mode = dev->conn_mode;
-    dopts.serial_hint = (opts && opts->serial_hint) ? opts->serial_hint : loaded_serial;
+    dopts.serial_hint = opts->serial_hint ? opts->serial_hint : loaded_serial;
     dopts.cached_wifi_addr = has_cached ? cached_wifi : NULL;
     dopts.pinned_cert_der = dev->pinned_cert_der;
     dopts.pinned_cert_len = dev->pinned_cert_len;
-    dopts.timeout_ms = (opts && opts->timeout_ms > 0) ? opts->timeout_ms : 0;
+    dopts.timeout_ms = opts->timeout_ms > 0 ? opts->timeout_ms : 0;
+    dopts.discovery = opts->discovery;
 
-    int drc = quaderno_discover_ex(&dopts, addr_buf, sizeof(addr_buf), derr, sizeof(derr));
-    if (drc != 0) {
-        quaderno_err_t code = (drc < 0) ? (quaderno_err_t)drc : QUADERNO_ERR_UNREACHABLE;
-        return q_err_set(err, code, 0, NULL, "%s", derr);
-    }
+    quaderno_err_t drc = quaderno_discover_ex(&dopts, addr_buf, sizeof(addr_buf), derr, sizeof(derr));
+    if (drc != QUADERNO_OK)
+        return q_err_set(err, drc, 0, NULL, "%s", derr[0] ? derr : "device discovery failed");
+
     dev->addr = q_strdup(addr_buf);
     if (!dev->addr) return q_err_set(err, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
     if (has_cached && strcmp(addr_buf, cached_wifi) == 0)
@@ -119,44 +210,43 @@ static quaderno_err_t resolve_session_addr(quaderno_t *dev, const quaderno_optio
     return QUADERNO_OK;
 }
 
-/**
- * Construct a session handle without performing authentication.
- *
- * Initialization pipeline & ownership invariants:
- *
- *   calloc(dev) --(fail)--> destroy(opts->transport) if provided, return NULL (NOMEM)
- *        |
- *        +-- immediately take ownership of opts->transport (every error path frees it)
- *        |
- *        v
- *   1. init_config_dir()           -- opts->config_dir > quaderno_default_config_dir()
- *   2. load_disk_creds_if_needed() -- fail-closed on corrupt devicecert.bin (ERR_CERT)
- *   3. apply_session_creds()       -- opts overrides > loaded creds; fail-closed on pin OOM
- *   4. resolve_session_addr()      -- opts->addr (explicit) > quaderno_discover_ex()
- *   5. default OpenSSL transport   -- allocated if opts->transport was NULL
- */
-quaderno_t *quaderno_new(const quaderno_options_t *opts, quaderno_error_t *err) {
+static void destroy_owned_opts_resources(quaderno_transport_t *t, quaderno_discovery_t *d) {
+    if (t) {
+        t->close(t->ctx);
+        t->destroy(t->ctx);
+    }
+    if (d) d->destroy(d->ctx);
+}
+
+quaderno_t *quaderno_new(const quaderno_options_t *raw_opts, quaderno_error_t *err) {
     q_err_clear(err);
+
+    quaderno_options_t opts;
+    if (q_read_extensible_opts(raw_opts, raw_opts ? raw_opts->struct_size : 0,
+                               &opts, sizeof(opts)) != QUADERNO_OK) {
+        q_err_set(err, QUADERNO_ERR_INVALID_ARG, 0, NULL, "invalid quaderno_options_t struct_size");
+        return NULL;
+    }
+
     quaderno_t *dev = calloc(1, sizeof(*dev));
     if (!dev) {
-        if (opts && opts->transport) {
-            opts->transport->close(opts->transport->ctx);
-            opts->transport->destroy(opts->transport->ctx);
-        }
+        destroy_owned_opts_resources(opts.transport, opts.discovery);
         q_err_set(err, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
         return NULL;
     }
-    /* Take ownership of custom transport immediately so every error path frees it */
-    if (opts && opts->transport) dev->transport = opts->transport;
-    dev->timeout_ms = (opts && opts->timeout_ms > 0) ? opts->timeout_ms : 60000;
-    dev->conn_mode = opts ? opts->conn_mode : QUADERNO_CONN_AUTO;
+
+    /* Take ownership of transport immediately; discovery is destroyed right after address resolution */
+    dev->transport = opts.transport;
+    dev->timeout_ms = opts.timeout_ms > 0 ? opts.timeout_ms : 60000;
+    dev->conn_mode = opts.conn_mode;
 
     q_creds_t loaded;
     memset(&loaded, 0, sizeof(loaded));
-    quaderno_err_t rc = init_config_dir(dev, opts, err);
-    if (rc == QUADERNO_OK) rc = load_disk_creds_if_needed(dev, opts, &loaded, err);
-    if (rc == QUADERNO_OK) rc = apply_session_creds(dev, opts, &loaded, err);
-    if (rc == QUADERNO_OK) rc = resolve_session_addr(dev, opts, loaded.serial, err);
+    quaderno_err_t rc = init_config_dir(dev, &opts, err);
+    if (rc == QUADERNO_OK) rc = load_disk_creds_if_needed(dev, &opts, &loaded, err);
+    if (rc == QUADERNO_OK) rc = apply_session_creds(dev, &opts, &loaded, err);
+    if (rc == QUADERNO_OK) rc = resolve_session_addr(dev, &opts, loaded.serial, err);
+    if (opts.discovery) opts.discovery->destroy(opts.discovery->ctx);
     q_creds_free(&loaded);
 
     if (rc != QUADERNO_OK) {
@@ -184,7 +274,6 @@ quaderno_t *quaderno_connect(const quaderno_options_t *opts, quaderno_error_t *e
         quaderno_free(dev);
         return NULL;
     }
-    /* Cache Wi-Fi address only after TLS-pinned authentication succeeds */
     if (!dev->explicit_addr && dev->conn_mode != QUADERNO_CONN_USB
         && dev->config_dir && quaderno_is_wifi_addr(dev->addr)) {
         q_creds_save_wifi_addr(dev->config_dir, dev->addr);
@@ -215,6 +304,169 @@ const char *quaderno_addr(const quaderno_t *dev) {
     return (dev && dev->addr) ? dev->addr : "";
 }
 
+/* --- Session-level HTTPS execution (safe retry + 401 re-auth) ----------------- */
+
+static quaderno_err_t ensure_https_connected(quaderno_t *dev) {
+    if (dev->connected) return QUADERNO_OK;
+    quaderno_transport_rc_t rc = dev->transport->connect(
+        dev->transport->ctx, dev->addr, QUADERNO_HTTPS_PORT,
+        1, dev->pinned_cert_der, dev->pinned_cert_len, dev->timeout_ms);
+    if (rc == QUADERNO_TRANSPORT_ERR_CERT_PIN) {
+        return q_err_set(&dev->last_error, QUADERNO_ERR_CERT, 0, NULL,
+                         "device TLS certificate does not match pinned certificate");
+    }
+    if (rc != QUADERNO_TRANSPORT_OK) {
+        return q_err_set(&dev->last_error, QUADERNO_ERR_UNREACHABLE, 0, NULL,
+                         "failed to connect to %s:%u", dev->addr, QUADERNO_HTTPS_PORT);
+    }
+    dev->connected = 1;
+    return QUADERNO_OK;
+}
+
+static int method_is_retry_safe(const char *method) {
+    /* Only retry idempotent methods on a stale keep-alive drop before any body bytes stream. */
+    return strcmp(method, "GET") == 0
+        || strcmp(method, "HEAD") == 0
+        || strcmp(method, "PUT") == 0
+        || strcmp(method, "DELETE") == 0;
+}
+
+static quaderno_err_t session_https_call(quaderno_t *dev, const char *method, const char *path,
+                                         const char *content_type, const void *body, size_t body_len,
+                                         const char *extra_headers,
+                                         quaderno_write_cb stream_cb, void *stream_ud,
+                                         qhttp_resp_t *resp_out, int allow_reauth, int require_auth) {
+    q_err_clear(&dev->last_error);
+    if (require_auth && !dev->authenticated) {
+        return q_err_set(&dev->last_error, QUADERNO_ERR_AUTH, 0, NULL,
+                         "session is not authenticated; call quaderno_authenticate() first");
+    }
+
+    qbuf_t hdrs;
+    int hrc = qhttp_build_headers(&hdrs, method, path, QUADERNO_HTTPS_PORT,
+                                  dev->cookie, content_type, body_len, extra_headers);
+    if (hrc != 0) {
+        qbuf_free(&hdrs);
+        return q_err_set(&dev->last_error,
+                         hrc == -2 ? QUADERNO_ERR_INVALID_ARG : QUADERNO_ERR_NOMEM,
+                         0, NULL,
+                         hrc == -2 ? "invalid HTTP request line or header" : "out of memory");
+    }
+
+    qhttp_io_rc_t io_rc = QHTTP_IO_NET_ERR;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        int reused = dev->connected;
+        quaderno_err_t crc = ensure_https_connected(dev);
+        if (crc != QUADERNO_OK) {
+            qbuf_free(&hdrs);
+            return crc;
+        }
+
+        io_rc = qhttp_exchange(dev->transport, &hdrs, body, body_len,
+                               stream_cb, stream_ud, QHTTP_MAX_JSON_BYTES, resp_out);
+        if (io_rc == QHTTP_IO_OK) break;
+
+        qhttp_resp_free(resp_out);
+        dev->transport->close(dev->transport->ctx);
+        dev->connected = 0;
+
+        /* Never retry sink abort, mid-stream drop (would corrupt stream!), protocol error,
+         * non-idempotent POST, or a failure on a freshly opened socket. */
+        if (io_rc != QHTTP_IO_NET_ERR || !reused || !method_is_retry_safe(method)) break;
+    }
+    qbuf_free(&hdrs);
+
+    if (io_rc == QHTTP_IO_SINK_ABORT) {
+        return q_err_set(&dev->last_error, QUADERNO_ERR_IO, 0, NULL,
+                         "%s %s: download aborted by write callback", method, path);
+    }
+    if (io_rc == QHTTP_IO_PROTO_ERR) {
+        return q_err_set(&dev->last_error, QUADERNO_ERR_PROTOCOL, 0, NULL,
+                         "%s %s: malformed or oversized HTTP response", method, path);
+    }
+    if (io_rc != QHTTP_IO_OK) {
+        return q_err_set(&dev->last_error, QUADERNO_ERR_UNREACHABLE, 0, NULL,
+                         "%s %s: lost contact with device", method, path);
+    }
+
+    if (resp_out->set_cookie) {
+        q_free_secret_str(dev->cookie);
+        dev->cookie = resp_out->set_cookie;
+        resp_out->set_cookie = NULL;
+    }
+    if (resp_out->will_close) {
+        dev->transport->close(dev->transport->ctx);
+        dev->connected = 0;
+    }
+
+    if (resp_out->status == 401 && allow_reauth && dev->private_key_pem && dev->authenticated
+        && strncmp(path, "/auth", 5) != 0) {
+        qhttp_resp_free(resp_out);
+        quaderno_err_t aerr = quaderno_authenticate(dev);
+        if (aerr != QUADERNO_OK) return aerr;
+        return session_https_call(dev, method, path, content_type, body, body_len,
+                                  extra_headers, stream_cb, stream_ud, resp_out, 0, 1);
+    }
+
+    if (resp_out->status < 200 || resp_out->status >= 300) {
+        quaderno_err_t rc = qhttp_map_error(&dev->last_error, method, path,
+                                            resp_out->status, &resp_out->body);
+        qhttp_resp_free(resp_out);
+        return rc;
+    }
+    return QUADERNO_OK;
+}
+
+quaderno_err_t q_session_call_raw(quaderno_t *dev, const char *method, const char *path,
+                                  const char *content_type, const void *body, size_t body_len,
+                                  const char *extra_headers,
+                                  quaderno_write_cb stream_cb, void *stream_ud,
+                                  qhttp_resp_t *resp_out) {
+    return session_https_call(dev, method, path, content_type, body, body_len,
+                              extra_headers, stream_cb, stream_ud, resp_out, 1, 1);
+}
+
+quaderno_err_t q_session_call_json(quaderno_t *dev, const char *method, const char *path,
+                                   const char *body, qjson_doc_t **doc_out,
+                                   const qjson_val_t **root_out) {
+    if (!path)
+        return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
+    qhttp_resp_t r;
+    memset(&r, 0, sizeof(r));
+    quaderno_err_t rc = q_session_call_raw(dev, method, path,
+                                           body ? "application/json" : NULL,
+                                           body, body ? strlen(body) : 0,
+                                           NULL, NULL, NULL, &r);
+    if (rc != QUADERNO_OK) return rc;
+    qjson_doc_t *doc = qjson_parse(r.body.data ? r.body.data : "", r.body.len);
+    qhttp_resp_free(&r);
+    const qjson_val_t *root = qjson_root(doc);
+    if (!doc || !qjson_is_obj(root)) {
+        qjson_free(doc);
+        return q_err_set(&dev->last_error, QUADERNO_ERR_PROTOCOL, 200, NULL,
+                         "%s %s: expected JSON object", method, path);
+    }
+    *doc_out = doc;
+    *root_out = root;
+    return QUADERNO_OK;
+}
+
+quaderno_err_t q_session_call_empty(quaderno_t *dev, const char *method, const char *path,
+                                    const char *body) {
+    if (!path)
+        return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
+    qhttp_resp_t r;
+    memset(&r, 0, sizeof(r));
+    quaderno_err_t rc = q_session_call_raw(dev, method, path,
+                                           body ? "application/json" : NULL,
+                                           body, body ? strlen(body) : 0,
+                                           NULL, NULL, NULL, &r);
+    qhttp_resp_free(&r);
+    return rc;
+}
+
+/* --- Authentication ----------------------------------------------------------- */
+
 static int is_auth_rejection_status(int status) {
     return status == 400 || status == 401 || status == 403 || status == 404;
 }
@@ -222,15 +474,17 @@ static int is_auth_rejection_status(int status) {
 static quaderno_err_t fetch_auth_nonce(quaderno_t *dev, char **nonce_out) {
     qbuf_t path;
     qbuf_init(&path);
-    if (qbuf_append_str(&path, "/auth/nonce/") != 0
-        || qbuf_append_url_enc(&path, dev->client_id) != 0) {
+    qbuf_append_str(&path, "/auth/nonce/");
+    qbuf_append_url_enc(&path, dev->client_id);
+    if (!qbuf_ok(&path)) {
         qbuf_free(&path);
         return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
     }
 
     qhttp_resp_t r;
     memset(&r, 0, sizeof(r));
-    quaderno_err_t rc = qhttp_call(dev, "GET", path.data, NULL, NULL, 0, NULL, NULL, NULL, &r, 0);
+    quaderno_err_t rc = session_https_call(dev, "GET", path.data, NULL, NULL, 0,
+                                           NULL, NULL, NULL, &r, 0, 0);
     qbuf_free(&path);
     if (rc != QUADERNO_OK) {
         if (is_auth_rejection_status(dev->last_error.http_status)) {
@@ -258,20 +512,20 @@ static quaderno_err_t fetch_auth_nonce(quaderno_t *dev, char **nonce_out) {
 static quaderno_err_t submit_signed_nonce(quaderno_t *dev, const char *sig_b64) {
     qbuf_t body;
     qbuf_init(&body);
-    int brc = qbuf_append_str(&body, "{\"client_id\":")
-            | qbuf_append_json_str(&body, dev->client_id)
-            | qbuf_append_str(&body, ",\"nonce_signed\":")
-            | qbuf_append_json_str(&body, sig_b64)
-            | qbuf_append_str(&body, "}");
-    if (brc != 0 || !body.data) {
+    qbuf_append_str(&body, "{\"client_id\":");
+    qbuf_append_json_str(&body, dev->client_id);
+    qbuf_append_str(&body, ",\"nonce_signed\":");
+    qbuf_append_json_str(&body, sig_b64);
+    qbuf_append_str(&body, "}");
+    if (!qbuf_ok(&body)) {
         qbuf_free(&body);
         return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
     }
 
     qhttp_resp_t r;
     memset(&r, 0, sizeof(r));
-    quaderno_err_t rc = qhttp_call(dev, "PUT", "/auth", "application/json", body.data, body.len,
-                                   NULL, NULL, NULL, &r, 0);
+    quaderno_err_t rc = session_https_call(dev, "PUT", "/auth", "application/json",
+                                           body.data, body.len, NULL, NULL, NULL, &r, 0, 0);
     qbuf_free(&body);
     qhttp_resp_free(&r);
     if (rc != QUADERNO_OK && is_auth_rejection_status(dev->last_error.http_status)) {
@@ -281,14 +535,6 @@ static quaderno_err_t submit_signed_nonce(quaderno_t *dev, const char *sig_b64) 
     return rc;
 }
 
-/**
- * Authenticate the session against the QUADERNO challenge-response login endpoint:
- *   1. GET /auth/nonce/{client_id}  -> JSON { "nonce": "..." }
- *   2. RSA-SHA256 sign(private_key_pem, nonce) -> Base64 signature
- *   3. PUT /auth { client_id, nonce_signed }   -> Set-Cookie: Credentials=...
- *
- * Maps HTTP 400/401/403/404 during login to QUADERNO_ERR_AUTH.
- */
 quaderno_err_t quaderno_authenticate(quaderno_t *dev) {
     if (!dev) return QUADERNO_ERR_INVALID_ARG;
     if (!dev->client_id || !dev->private_key_pem)
@@ -314,7 +560,19 @@ quaderno_err_t quaderno_authenticate(quaderno_t *dev) {
 
     rc = submit_signed_nonce(dev, sig_b64);
     free(sig_b64);
+    if (rc == QUADERNO_OK) dev->authenticated = 1;
     return rc;
+}
+
+/* --- Pre-auth info (routed through dev->transport, never bypassing it!) ------- */
+
+static quaderno_err_t session_reg_get(quaderno_t *dev, const char *path, qhttp_resp_t *r) {
+    if (dev->connected) {
+        dev->transport->close(dev->transport->ctx);
+        dev->connected = 0;
+    }
+    return qhttp_reg_call(dev->transport, dev->addr, dev->timeout_ms,
+                          "GET", path, NULL, r, &dev->last_error);
 }
 
 quaderno_err_t quaderno_device_info(quaderno_t *dev, quaderno_device_info_t *out) {
@@ -322,8 +580,7 @@ quaderno_err_t quaderno_device_info(quaderno_t *dev, quaderno_device_info_t *out
     memset(out, 0, sizeof(*out));
     qhttp_resp_t r;
     memset(&r, 0, sizeof(r));
-    quaderno_err_t rc = qhttp_reg_call(NULL, dev->addr, dev->timeout_ms,
-                                       "GET", "/register/information", NULL, &r, &dev->last_error);
+    quaderno_err_t rc = session_reg_get(dev, "/register/information", &r);
     if (rc != QUADERNO_OK) return rc;
     qjson_doc_t *j = (r.status == 200 && r.body.data) ? qjson_parse(r.body.data, r.body.len) : NULL;
     qhttp_resp_free(&r);
@@ -342,8 +599,7 @@ quaderno_err_t quaderno_serial_number(quaderno_t *dev, char *out, size_t out_cap
     if (!dev || !out || out_cap == 0) return QUADERNO_ERR_INVALID_ARG;
     qhttp_resp_t r;
     memset(&r, 0, sizeof(r));
-    quaderno_err_t rc = qhttp_reg_call(NULL, dev->addr, dev->timeout_ms,
-                                       "GET", "/register/serial_number", NULL, &r, &dev->last_error);
+    quaderno_err_t rc = session_reg_get(dev, "/register/serial_number", &r);
     if (rc != QUADERNO_OK) return rc;
     qjson_doc_t *j = (r.status == 200 && r.body.data) ? qjson_parse(r.body.data, r.body.len) : NULL;
     qhttp_resp_free(&r);
@@ -352,36 +608,30 @@ quaderno_err_t quaderno_serial_number(quaderno_t *dev, char *out, size_t out_cap
         qjson_free(j);
         return q_err_set(&dev->last_error, QUADERNO_ERR_PROTOCOL, 0, NULL, "missing serial value");
     }
-    q_strlcpy(out, v, out_cap);
+    rc = q_session_copy_out(dev, v, out, out_cap);
     qjson_free(j);
-    return QUADERNO_OK;
+    return rc;
 }
 
 quaderno_err_t quaderno_ping(quaderno_t *dev) {
     if (!dev) return QUADERNO_ERR_INVALID_ARG;
-    qhttp_resp_t r;
-    memset(&r, 0, sizeof(r));
-    quaderno_err_t rc = qhttp_call(dev, "GET", "/ping", NULL, NULL, 0, NULL, NULL, NULL, &r, 1);
-    qhttp_resp_free(&r);
-    return rc;
+    return q_session_call_empty(dev, "GET", "/ping", NULL);
 }
 
 quaderno_err_t quaderno_api_version(quaderno_t *dev, char *out, size_t out_cap) {
     if (!dev || !out || out_cap == 0) return QUADERNO_ERR_INVALID_ARG;
-    qhttp_resp_t r;
-    memset(&r, 0, sizeof(r));
-    quaderno_err_t rc = qhttp_call(dev, "GET", "/api_version", NULL, NULL, 0, NULL, NULL, NULL, &r, 1);
+    qjson_doc_t *doc = NULL;
+    const qjson_val_t *j = NULL;
+    quaderno_err_t rc = q_session_call_json(dev, "GET", "/api_version", NULL, &doc, &j);
     if (rc != QUADERNO_OK) return rc;
-    qjson_doc_t *j = qjson_parse(r.body.data ? r.body.data : "", r.body.len);
-    qhttp_resp_free(&r);
-    const char *v = j ? qjson_str(qjson_root(j), "value") : NULL;
+    const char *v = qjson_str(j, "value");
     if (!v) {
-        qjson_free(j);
+        qjson_free(doc);
         return q_err_set(&dev->last_error, QUADERNO_ERR_PROTOCOL, 200, NULL, "missing api_version");
     }
-    q_strlcpy(out, v, out_cap);
-    qjson_free(j);
-    return QUADERNO_OK;
+    rc = q_session_copy_out(dev, v, out, out_cap);
+    qjson_free(doc);
+    return rc;
 }
 
 quaderno_err_t quaderno_request_json(quaderno_t *dev, const char *method, const char *path,
@@ -389,10 +639,10 @@ quaderno_err_t quaderno_request_json(quaderno_t *dev, const char *method, const 
     if (!dev || !method || !path) return QUADERNO_ERR_INVALID_ARG;
     qhttp_resp_t r;
     memset(&r, 0, sizeof(r));
-    quaderno_err_t rc = qhttp_call(dev, method, path,
-                                   json_body ? "application/json" : NULL,
-                                   json_body, json_body ? strlen(json_body) : 0,
-                                   NULL, NULL, NULL, &r, 1);
+    quaderno_err_t rc = q_session_call_raw(dev, method, path,
+                                           json_body ? "application/json" : NULL,
+                                           json_body, json_body ? strlen(json_body) : 0,
+                                           NULL, NULL, NULL, &r);
     if (rc != QUADERNO_OK) return rc;
     if (json_out) {
         *json_out = r.body.data ? q_strdup(r.body.data) : q_strdup("");

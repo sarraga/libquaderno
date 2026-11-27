@@ -31,20 +31,30 @@ SRCS := \
     src/core/pairing.c \
     src/core/credentials.c \
     src/core/client.c \
-    src/core/api.c \
+    src/core/api_transfer.c \
+    src/core/api_docs.c \
+    src/core/api_viewer.c \
+    src/core/api_system.c \
     src/transport/transport_openssl.c \
+    src/transport/mdns_discover.c \
+    src/transport/mdns_platform.c \
     src/transport/mdns_udp.c \
     src/platform/discovery.c \
     src/platform/paths.c \
+    src/platform/usb_common.c \
     $(USB_SRC)
 
 OBJS := $(SRCS:.c=.o)
 LIB  := libquaderno.a
 
-CLI_SRCS := \
-    examples/quaderno_cli/main.cpp \
+CLI_LIB_SRCS := \
+    examples/quaderno_cli/cli_core.cpp \
     examples/quaderno_cli/cli_files.cpp \
     examples/quaderno_cli/cli_device.cpp
+
+CLI_SRCS := \
+    examples/quaderno_cli/main.cpp \
+    $(CLI_LIB_SRCS)
 
 .PHONY: all cli test clean
 
@@ -67,8 +77,8 @@ tests/test_libquaderno: tests/test_libquaderno.c $(LIB)
 tests/test_cpp_wrapper: tests/test_cpp_wrapper.cpp $(LIB)
 	$(CXX) $(CXXFLAGS) $(SSL_CFLAGS) $(INCLUDES) $< $(LIB) $(SSL_LIBS) $(PLATFORM_LIBS) -o $@
 
-tests/test_cli_put: tests/test_cli_put.cpp $(CLI_SRCS) $(LIB)
-	$(CXX) $(CXXFLAGS) -DQUADERNO_CLI_NO_MAIN $(SSL_CFLAGS) $(INCLUDES) -Iexamples/quaderno_cli tests/test_cli_put.cpp $(CLI_SRCS) $(LIB) $(SSL_LIBS) $(PLATFORM_LIBS) -o $@
+tests/test_cli_put: tests/test_cli_put.cpp $(CLI_LIB_SRCS) $(LIB)
+	$(CXX) $(CXXFLAGS) $(SSL_CFLAGS) $(INCLUDES) -Iexamples/quaderno_cli tests/test_cli_put.cpp $(CLI_LIB_SRCS) $(LIB) $(SSL_LIBS) $(PLATFORM_LIBS) -o $@
 
 test: tests/test_libquaderno tests/test_cpp_wrapper tests/test_cli_put
 	./tests/test_libquaderno

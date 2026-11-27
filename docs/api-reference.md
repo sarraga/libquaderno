@@ -1,6 +1,6 @@
 # libquaderno API Reference
 
-Complete reference for **libquaderno `1.0.0`** targeting **Fujitsu QUADERNO Web API v2.1** (firmware `2.2.09.11030FP`).
+Complete reference for **libquaderno `2.0.0`** targeting **Fujitsu QUADERNO Web API v2.1** (firmware `2.2.09.11030FP`).
 
 For tutorials, architecture diagrams, and end-to-end examples, see the [Developer Guide](developer-guide.md).
 
@@ -49,20 +49,20 @@ For tutorials, architecture diagrams, and end-to-end examples, see the [Develope
 ## 1.1 Version & Error Codes
 
 ```c
-#define LIBQUADERNO_VERSION "1.0.0"
+#define LIBQUADERNO_VERSION "2.0.0"
 ```
 
-### `enum quaderno_err` (`quaderno_err_t`)
+### `enum quaderno_err` (`quaderno_err_t`, declared in `quaderno_transport.h`)
 
 | Code | Value | Meaning / Trigger |
 |---|---:|---|
 | `QUADERNO_OK` | `0` | Success. |
-| `QUADERNO_ERR_INVALID_ARG` | `-1` | `NULL` required argument, negative size, `DIRECT` mode without `addr`, or CR/LF in request line/header. |
+| `QUADERNO_ERR_INVALID_ARG` | `-1` | `NULL` required argument, invalid `struct_size`, negative size, `DIRECT` mode without `addr`, or CR/LF in request line/header. |
 | `QUADERNO_ERR_NOMEM` | `-2` | Heap allocation failed. |
-| `QUADERNO_ERR_IO` | `-3` | Local file open/read/seek/write error or streaming callback abort. |
-| `QUADERNO_ERR_UNREACHABLE` | `-4` | Device unreachable, TCP connect/timeout failure, link down, or port `8443` silent. |
+| `QUADERNO_ERR_IO` | `-3` | Local file open/read/seek/write error or streaming write-callback abort. |
+| `QUADERNO_ERR_UNREACHABLE` | `-4` | Device unreachable, TCP connect/timeout failure, link down, mid-stream drop, or port `8443` silent. |
 | `QUADERNO_ERR_CERT` | `-5` | Peer leaf X.509 DER cert mismatch or corrupt `devicecert.bin`. |
-| `QUADERNO_ERR_AUTH` | `-6` | Login rejected (HTTP 400/401/403/404 on `/auth`) or HTTP 401/403 after re-auth retry. |
+| `QUADERNO_ERR_AUTH` | `-6` | Unauthenticated handle, login rejected (HTTP 400/401/403/404 on `/auth`), or HTTP 401/403 after re-auth retry. |
 | `QUADERNO_ERR_PAIRING` | `-7` | Pairing handshake mismatch, user cancellation, oversized DH `yb`, or already paired (`force == 0`). |
 | `QUADERNO_ERR_WRONG_PIN` | `-8` | HTTP 403 with device `error_code` `"40301"` on `POST /register/ca`. |
 | `QUADERNO_ERR_HTTP` | `-9` | Other HTTP 4xx/5xx error or stalled/uncompleted chunked upload. |
@@ -74,6 +74,9 @@ For tutorials, architecture diagrams, and end-to-end examples, see the [Develope
 | `QUADERNO_ERR_NOT_PAIRED` | `-15` | Missing `client_id` or `private_key_pem` when authenticating. |
 | `QUADERNO_ERR_SERIAL_MODE` | `-16` | USB device stayed in or reverted to CDC-ACM serial mode (`PID 0x1656`). |
 | `QUADERNO_ERR_DEVICE_NOT_FOUND` | `-17` | No matching QUADERNO found on USB or Wi-Fi (or multiple devices without `serial_hint`). |
+| `QUADERNO_ERR_EXISTS` | `-18` | HTTP 400 with device `error_code` `"40007"` (conflicting filename/folder name already exists). |
+| `QUADERNO_ERR_WIFI_OFF` | `-19` | HTTP 403 with device `error_code` `"40304"` (operation rejected because Wi-Fi is off). |
+| `QUADERNO_ERR_BUFFER_TOO_SMALL` | `-20` | Caller-supplied output buffer too small to hold the full NUL-terminated result. |
 
 ### `struct quaderno_error` (`quaderno_error_t`)
 
@@ -116,17 +119,17 @@ Interactive PIN provider invoked during step 3 of pairing. Write a NUL-terminate
 | `quaderno_battery_t` | *(value type)* | `int level` (`0..100` or `-1`), `status[32]`, `health[32]`, `plugged[32]`, `pen[32]`, `icon_type[32]`. |
 | `quaderno_storage_t` | *(value type)* | `int64_t capacity`, `int64_t available`. |
 | `quaderno_view_pane_t` | *(owned by `quaderno_viewing_t`)* | `entry_id`, `entry_path`, `ext_id`, `title`, `display_mode`, `position`, `int current_page`, `int total_pages`. |
-| `quaderno_viewing_t` | `quaderno_viewing_free()` | `orientation[32]` (`"portlait"`/`"landscape"`), `view_mode[32]` (`"single"`/`"double"`), `quaderno_view_pane_t *views`, `size_t count`. |
+| `quaderno_viewing_t` | `quaderno_viewing_free()` | `orientation[32]` (`"portrait"`/`"landscape"`, wire `"portlait"` typo normalized), `view_mode[32]` (`"single"`/`"double"`), `quaderno_view_pane_t *views`, `size_t count`. |
 | `quaderno_template_t` | `quaderno_template_free()` | `id`, `name`, `created_date`, `int is_modifiable` (`1`/`0`). |
 | `quaderno_template_list_t` | `quaderno_template_list_free()` | `quaderno_template_t *items`, `size_t count`. |
 | `quaderno_wifi_ap_t` | *(value type)* | `ssid[128]` (Base64-decoded), `security[32]`, `frequency_band[16]`, `rssi_level[16]`, `state[32]`. |
 | `quaderno_wifi_ap_list_t` | `quaderno_wifi_ap_list_free()` | `quaderno_wifi_ap_t *items`, `size_t count`. |
-| `quaderno_wifi_config_t` | *(caller-owned strings)* | Required: `ssid`, `security` (`"nonsec"`/`"psk"`/`"eap"`). Optional: `passwd`, `dhcp`, `static_address`, `network_mask`, `gateway`, `dns1`, `dns2`, `proxy`, `proxy_host`, `proxy_port`, `eap`, `eap_phase2`, `eap_id`, `eap_anid`, `eap_cacert`, `eap_cert`. |
-| `quaderno_firmware_precheck_t` | *(value type)* | `battery[16]` (`"ok"`/`"ng"`), `image_file[16]` (`"ok"`/`"ng"`). |
+| `quaderno_wifi_config_t` | `quaderno_wifi_config_init()` | `struct_size`; Required: `ssid`, `security` (`"nonsec"`/`"psk"`/`"eap"`). Optional: `passwd`, `quaderno_tristate_t dhcp`, `static_address`, `network_mask`, `gateway`, `dns1`, `dns2`, `quaderno_tristate_t proxy`, `proxy_host`, `proxy_port`, `eap`, `eap_phase2`, `eap_id`, `eap_anid`, `eap_cacert`, `eap_cert`. |
+| `quaderno_firmware_precheck_t` | *(value type)* | `int battery_ok` (`1`/`0`), `int image_file_ok` (`1`/`0`). |
 | `quaderno_dialog_t` | *(caller-owned strings)* | `title`, `message`, `button_caption`. |
 | `quaderno_confirm_dialog_t` | *(caller-owned strings)* | `title`, `message`, `positive_button_caption`, `negative_button_caption`. |
-| `quaderno_search_opts_t` | *(caller-owned strings)* | `target` (`"document_meta"` default, `"document_body"`, `"annotation_pattern"`), `entry_type` (`"all"` default, `"documents"`, `"notes"`), `annotation_type`, `origin_folder_id`, `order_type`, `fields`, `size_t limit` (`0` = all), `int use_v2`. |
-| `quaderno_options_t` | *(transfers `transport`)* | `addr`, `conn_mode`, `config_dir`, `client_id`, `private_key_pem`, `pinned_cert_der`, `pinned_cert_len`, `serial_hint`, `timeout_ms` (`<=0` -> `60000`), `transport`. |
+| `quaderno_search_opts_t` | `quaderno_search_opts_init()` | `struct_size`, `target` (`"document_meta"` default, `"document_body"`, `"annotation_pattern"`), `entry_type` (`"all"` default, `"documents"`, `"notes"`), `annotation_type`, `origin_folder_id`, `order_type`, `fields`, `size_t limit` (`0` = all), `int use_v2`. |
+| `quaderno_options_t` | `quaderno_options_init()` | `struct_size`, `addr`, `conn_mode`, `config_dir`, `client_id`, `private_key_pem`, `pinned_cert_der`, `pinned_cert_len`, `serial_hint`, `timeout_ms` (`<=0` -> `60000`), `transport` (owned), `discovery` (owned). |
 
 ---
 
@@ -195,20 +198,21 @@ Runs the 4-step RFC 3526 Group 14 DH + PIN pairing protocol over HTTP `:8080`.
 quaderno_err_t quaderno_pair(const quaderno_options_t *opts, quaderno_pin_cb pin_cb,
                              void *pin_ud, int force, quaderno_error_t *err);
 ```
-High-level pairing orchestrator: discovers device (if `opts->addr == NULL`), runs `quaderno_register()`, persists credentials atomically (`0700` dir, `0600` private key), verifies HTTPS `:8443` login + TLS pin (when `opts->transport == NULL`), and caches Wi-Fi IP.
+High-level pairing orchestrator: discovers device (if `opts->addr == NULL`), runs `quaderno_register()`, persists credentials atomically (`0700` dir, `0600` private key), **always** verifies HTTPS `:8443` login + TLS pin through the same transport, and caches Wi-Fi IP.
+- **Ownership**: Uniform with `quaderno_new()`/`quaderno_connect()` — takes ownership of `opts->transport` and `opts->discovery` immediately and destroys them on both success and failure.
 - **Errors**: `PAIRING` if already paired and `force == 0`, plus errors from discovery, `quaderno_register()`, `IO`, or post-pairing auth.
 
 #### `quaderno_device_info`
 ```c
 quaderno_err_t quaderno_device_info(quaderno_t *dev, quaderno_device_info_t *out);
 ```
-Queries pre-auth `GET :8080/register/information` into `out`.
+Queries pre-auth `GET :8080/register/information` into `out` (routed through `dev->transport`).
 
 #### `quaderno_serial_number`
 ```c
 quaderno_err_t quaderno_serial_number(quaderno_t *dev, char *out, size_t out_cap);
 ```
-Queries pre-auth `GET :8080/register/serial_number` into `out` (`out_cap > 0`).
+Queries pre-auth `GET :8080/register/serial_number` into `out` (routed through `dev->transport`; returns `QUADERNO_ERR_BUFFER_TOO_SMALL` if `out_cap` is insufficient).
 
 ---
 
@@ -349,7 +353,7 @@ Replaces contents of `doc_id` from regular file `local_path` (`PUT /documents/{d
 | `quaderno_indicate(dev, dialog, show_anim, id_out, id_cap)` | `POST /system/controls/indicate` | `id_out` optional. |
 | `quaderno_update_indication(dev, id, dialog, show_anim)` | `PUT /system/controls/indicate/{id}` | — |
 | `quaderno_dismiss_indication(dev, id)` | `DELETE /system/controls/indicate/{id}` | — |
-| `quaderno_firmware_precheck(dev, out)` | `GET /system/controls/update_firmware/precheck` | Checks `battery` and `image_file` (`"ok"`/`"ng"`). |
+| `quaderno_firmware_precheck(dev, out)` | `GET /system/controls/update_firmware/precheck` | Populates `battery_ok` and `image_file_ok` booleans (`1` / `0`). |
 | `quaderno_upload_firmware(dev, pkg_path, out)` | Chunked `PUT /system/controls/update_firmware/file` | `out` optional. |
 | `quaderno_start_firmware_update(dev)` | `PUT /system/controls/update_firmware` | — |
 | `quaderno_notify_login_result(dev, success)` | `PUT /notify/login_result` | `success != 0` -> `"success"`, else `"failure"`. |
@@ -375,9 +379,10 @@ Sends an arbitrary authenticated JSON request over HTTPS `:8443`.
 
 | Function | Behavior & Return |
 |---|---|
-| `quaderno_decode_ssid(raw, out, out_cap)` | Decodes canonical Base64 UTF-8 SSIDs; copies `raw` verbatim if plain text, non-canonical Base64, invalid UTF-8, or contains control characters. Returns `0` on success, `-1` on invalid args. |
+| `quaderno_norm_remote_path(raw, out, out_cap)` | Normalizes a remote path to `"Document"` or `"Document/..."` (stripping leading/trailing `/`, mapping `""` and `"."` to `"Document"`). Returns `QUADERNO_OK`, `QUADERNO_ERR_INVALID_ARG`, or `QUADERNO_ERR_BUFFER_TOO_SMALL`. |
+| `quaderno_decode_ssid(raw, out, out_cap)` | Decodes canonical Base64 UTF-8 SSIDs; copies `raw` verbatim if plain text, non-canonical Base64, invalid UTF-8, or contains control characters. Returns `quaderno_err_t` (`QUADERNO_OK`, `INVALID_ARG`, `BUFFER_TOO_SMALL`). |
 | `quaderno_safe_local_name(name)` | Returns `1` if `name` is a safe single filename component (non-empty, not `.`/`..`, no `/`, `\`, or NUL; on Windows also rejects `:`, trailing space/dot, and reserved DOS names); `0` otherwise. |
-| `quaderno_sanitize_terminal(text, out, out_cap)` | Escapes C0/C1 control characters (including ANSI `ESC` and UTF-8 `U+0080..U+009F`) to `\xNN` while preserving `\n` and `\t`. Returns `0` on success, `-1` on invalid args. |
+| `quaderno_sanitize_terminal(text, out, out_cap)` | Escapes C0/C1 control characters (including ANSI `ESC` and UTF-8 `U+0080..U+009F`) to `\xNN` while preserving `\n` and `\t`. Returns `quaderno_err_t` (`QUADERNO_OK`, `INVALID_ARG`, `BUFFER_TOO_SMALL`). |
 
 ---
 
@@ -412,7 +417,7 @@ All helpers tolerate `NULL` pointers and zero-initialize the target struct after
 
 | Method | Signature & Contract |
 |---|---|
-| `connect` | `int (*)(void *ctx, const char *host, uint16_t port, int use_tls, const uint8_t *pinned_der, size_t pinned_len, int timeout_ms)` -> `0` ok, `-2` cert pin mismatch, `-1` network/TLS error. |
+| `connect` | `quaderno_transport_rc_t (*)(void *ctx, const char *host, uint16_t port, int use_tls, const uint8_t *pinned_der, size_t pinned_len, int timeout_ms)` -> `QUADERNO_TRANSPORT_OK` (`0`), `QUADERNO_TRANSPORT_ERR_CERT_PIN` (`-2`), or `QUADERNO_TRANSPORT_ERR` (`-1`). |
 | `send` | `quaderno_ssize_t (*)(void *ctx, const void *buf, size_t len)` -> bytes written (`> 0`) or `-1`. |
 | `recv` | `quaderno_ssize_t (*)(void *ctx, void *buf, size_t len)` -> bytes read (`> 0`), `0` on EOF, or `-1`. |
 | `close` | `void (*)(void *ctx)` -> closes active socket; handle stays reusable for next `connect()`. |
@@ -423,20 +428,20 @@ All helpers tolerate `NULL` pointers and zero-initialize the target struct after
 | Field / Method | Contract |
 |---|---|
 | `name`, `ctx` | Backend label and opaque context. |
-| `discover` | `int (*)(void *ctx, const char *serial_hint, char *addr_out, size_t addr_cap, int timeout_ms, char *err_out, size_t err_cap)` -> `0` ok, or negative `quaderno_err_t`. |
+| `discover` | `quaderno_err_t (*)(void *ctx, const char *serial_hint, char *addr_out, size_t addr_cap, int timeout_ms, char *err_out, size_t err_cap)` -> `QUADERNO_OK` or negative `quaderno_err_t`. |
 | `destroy` | `void (*)(void *ctx)` -> frees backend context + vtable. |
 
 ## 2.3 Built-In Factories & Discovery Functions
 
 | Function | Returns / Ownership |
 |---|---|
-| `quaderno_transport_openssl_new()` | OpenSSL 3 TLS 1.2+/TCP transport (`NULL` on OOM). Free via `t->destroy(t->ctx)` or transfer to `quaderno_new()`. |
-| `quaderno_discovery_usb_new()` | OS-native USB discovery backend (`NULL` on OOM). Free via `d->destroy(d->ctx)`. |
-| `quaderno_discovery_mdns_new()` | Wi-Fi mDNS discovery backend (`NULL` on OOM). Free via `d->destroy(d->ctx)`. |
-| `quaderno_ipv6_from_serial(serial, out, out_cap)` | Derives `fe80::xxxx:xxxx:xxxx:xxxx` (requires `out_cap >= 40`). Returns `0` ok, `-1` invalid. |
+| `quaderno_transport_openssl_new()` | OpenSSL 3 TLS 1.2+/TCP transport (`NULL` on OOM). Free via `t->destroy(t->ctx)` or transfer to `quaderno_new()`/`quaderno_pair()`. |
+| `quaderno_discovery_usb_new()` | OS-native USB discovery backend (`NULL` on OOM). Free via `d->destroy(d->ctx)` or transfer via `opts.discovery`. |
+| `quaderno_discovery_mdns_new()` | Wi-Fi mDNS discovery backend (`NULL` on OOM). Free via `d->destroy(d->ctx)` or transfer via `opts.discovery`. |
+| `quaderno_discover_opts_init(opts)` | Zero-initializes `quaderno_discover_opts_t` and sets `struct_size`. |
+| `quaderno_ipv6_from_serial(serial, out, out_cap)` | Derives `fe80::xxxx:xxxx:xxxx:xxxx`. Returns `QUADERNO_OK`, `QUADERNO_ERR_INVALID_ARG`, or `QUADERNO_ERR_BUFFER_TOO_SMALL`. |
 | `quaderno_is_wifi_addr(addr)` | Returns `1` for usable LAN/routable IPv4 or non-link-local IPv6, `0` otherwise. |
-| `quaderno_discover_ex(opts, addr_out, addr_cap, err_out, err_cap)` | Runs USB/Wi-Fi discovery with optional `cached_wifi_addr` and TLS pin. Returns `0` ok or negative `quaderno_err_t`. |
-| `quaderno_discover_addr(mode, serial_hint, addr_out, addr_cap, timeout_ms, err_out, err_cap)` | Simplified discovery wrapper returning `0` ok or `-1` on error. |
+| `quaderno_discover_ex(opts, addr_out, addr_cap, err_out, err_cap)` | Runs USB/Wi-Fi (or injected `opts->discovery`) discovery with optional `cached_wifi_addr` and TLS pin. Returns `quaderno_err_t`. |
 | `quaderno_default_config_dir()` | Returns heap-allocated OS default credentials directory (free via `quaderno_free_mem()`), or `NULL`. |
 
 ---
@@ -451,6 +456,11 @@ All exceptions derive from `quaderno::Error : std::runtime_error`, carrying `qua
 
 | C Error Code | C++ Exception Class | Base Class |
 |---|---|---|
+| `QUADERNO_ERR_INVALID_ARG` | `InvalidArgError` | `Error` |
+| `QUADERNO_ERR_IO` | `IoError` | `Error` |
+| `QUADERNO_ERR_CRYPTO` | `CryptoError` | `Error` |
+| `QUADERNO_ERR_BUFFER_TOO_SMALL` | `BufferTooSmallError` | `Error` |
+| `QUADERNO_ERR_PROTOCOL` | `ProtocolError` | `Error` |
 | `QUADERNO_ERR_DEVICE_NOT_FOUND` | `DeviceNotFoundError` | `ConnectError` |
 | `QUADERNO_ERR_SERIAL_MODE` | `SerialModeError` | `ConnectError` |
 | `QUADERNO_ERR_UNREACHABLE` | `DeviceUnreachableError` | `ConnectError` |
@@ -459,28 +469,30 @@ All exceptions derive from `quaderno::Error : std::runtime_error`, carrying `qua
 | `QUADERNO_ERR_CERT` | `CertificateError` | `AuthError` |
 | `QUADERNO_ERR_PAIRING` | `PairingError` | `Error` |
 | `QUADERNO_ERR_WRONG_PIN` | `WrongPinError` | `PairingError` |
+| `QUADERNO_ERR_NOT_FOUND` | `NotFoundError` | `RequestError` |
+| `QUADERNO_ERR_EXISTS` | `ExistsError` | `RequestError` |
+| `QUADERNO_ERR_WIFI_OFF` | `WifiOffError` | `RequestError` |
 | `QUADERNO_ERR_LOCKED` | `LockedError` | `RequestError` |
 | `QUADERNO_ERR_STORAGE_FULL` | `StorageFullError` | `RequestError` |
 | `QUADERNO_ERR_HTTP` | `RequestError` | `Error` |
-| `QUADERNO_ERR_PROTOCOL` | `ProtocolError` | `Error` |
-| `QUADERNO_ERR_NOT_FOUND` | `NotFoundError` | `Error` |
 | *(all others)* | `Error` | `std::runtime_error` |
 
 ## 3.2 Value Models
 
-- `Entry`: owning C++ version of `quaderno_entry_t`, with `is_folder()`, `is_document()`, and `relpath()` (strips leading `"Document/"`).
-- `UploadResult`, `DeviceInfo`, `FirmwareVersion`, `ViewPane`, `Viewing`, `Template`, `WifiAp`, `FirmwarePrecheck`, `Dialog`, `ConfirmDialog`.
+- `Entry`: owning C++ version of `quaderno_entry_t`, with typed `EntryType kind` (`Unknown`/`Document`/`Folder`), `is_folder()`, `is_document()`, and `relpath()` (strips leading `"Document/"`).
+- `UploadResult`, `DeviceInfo`, `FirmwareVersion`, `ViewPane`, `Viewing`, `Template`, `WifiAp`, `FirmwarePrecheck` (`bool battery_ok, image_file_ok`), `Dialog`, `ConfirmDialog`.
 
 ## 3.3 Free Functions
 
-- `std::string ipv6_from_serial(const std::string &serial)` *(throws `Error` on invalid serial)*
+- `std::string norm_remote_path(const std::string &raw)`
+- `std::string ipv6_from_serial(const std::string &serial)` *(throws `InvalidArgError` on invalid serial)*
 - `bool is_wifi_addr(const std::string &addr)`
 - `std::string decode_ssid(const std::string &raw)`
 - `bool safe_local_name(const std::string &name)`
-- `std::string sanitize_terminal(const std::string &text)`
+- `std::string sanitize_terminal(const std::string &text)` *(fail-closed, escapes embedded NULs)*
 - `std::string default_config_dir()`
-- `std::string discover(quaderno_conn_mode_t mode = QUADERNO_CONN_AUTO, const std::string &serial_hint = "", int timeout_ms = 0, const std::string &cached_wifi_addr = "", const std::vector<uint8_t> &pinned_cert = {})`
-- `void pair(const quaderno_options_t &opts, std::function<std::optional<std::string>()> pin_provider, bool force = false)` *(exception-safe across C callback boundary)*
+- `std::string discover(quaderno_conn_mode_t mode = QUADERNO_CONN_AUTO, const std::string &serial_hint = "", int timeout_ms = 0, const std::string &cached_wifi_addr = "", const std::vector<uint8_t> &pinned_cert = {}, quaderno_discovery_t *custom_discovery = nullptr)`
+- `void pair(const quaderno_options_t &opts, std::function<std::optional<std::string>()> pin_provider, bool force = false)` *(exception-safe across C callback boundary; owns `opts.transport` & `opts.discovery`)*
 
 ## 3.4 `quaderno::Device` Class
 

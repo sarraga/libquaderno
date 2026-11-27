@@ -1,13 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * usb_win32.c — Windows USB discovery and CDC-ACM -> RNDIS mode switching via
- * SetupAPI, Win32 COM port I/O, and IP Helper (GetAdaptersAddresses).
- *
- * Sends the RNDIS mode-switch frame over the CDC-ACM COM port:
- *   01 00 00 01 00 00 00 01 00 04  (byte 8 = 0x00 -> RNDIS mode)
+ * usb_win32.c — Windows SetupAPI + COM RNDIS + IP Helper USB driver for usb_common.c.
  */
 
-#include "internal.h"
+#include "usb_internal.h"
 
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -20,15 +16,25 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const uint8_t SWITCH_TO_RNDIS[10] = {
+static const uint8_t Q_SWITCH_TO_RNDIS[10] = {
     0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, QUADERNO_USB_MODE_RNDIS, 0x04
 };
+
+static void ensure_winsock(void) {
+    static int ready = 0;
+    if (!ready) {
+        WSADATA wd;
+        if (WSAStartup(MAKEWORD(2, 2), &wd) == 0) ready = 1;
+    }
+}
 
 static int switch_com_rndis(const char *com_port) {
     char path[64];
     snprintf(path, sizeof(path), "\\\\.\\%s", com_port);
     HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
-    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (h == INVALID_HANDLE_VALUE) {
+        return GetLastError() == ERROR_ACCESS_DENIED ? -2 : -1;
+    }
     DCB dcb;
     memset(&dcb, 0, sizeof(dcb));
     dcb.DCBlength = sizeof(dcb);
@@ -40,65 +46,72 @@ static int switch_com_rndis(const char *com_port) {
         SetCommState(h, &dcb);
     }
     DWORD written = 0;
-    WriteFile(h, SWITCH_TO_RNDIS, sizeof(SWITCH_TO_RNDIS), &written, NULL);
+    WriteFile(h, Q_SWITCH_TO_RNDIS, sizeof(Q_SWITCH_TO_RNDIS), &written, NULL);
     FlushFileBuffers(h);
     CloseHandle(h);
-    return written == sizeof(SWITCH_TO_RNDIS) ? 0 : -1;
+    return written == sizeof(Q_SWITCH_TO_RNDIS) ? 0 : -1;
 }
 
-static int find_serial_com_port(const char *serial_hint, char *com_out, size_t com_cap,
-                                char *serial_out, size_t ser_cap) {
+static size_t list_win32_usb(q_usb_dev_t out[], size_t cap) {
+    ensure_winsock();
+    size_t count = 0;
+
+    /* 1. CDC-ACM serial COM ports (PID 1656) */
     HDEVINFO info = SetupDiGetClassDevsA(&GUID_DEVCLASS_PORTS, "USB", NULL, DIGCF_PRESENT);
-    if (info == INVALID_HANDLE_VALUE) return -1;
-    SP_DEVINFO_DATA data;
-    data.cbSize = sizeof(data);
-    int found = -1;
-    for (DWORD i = 0; SetupDiEnumDeviceInfo(info, i, &data); ++i) {
-        char inst[256] = { 0 };
-        if (!SetupDiGetDeviceInstanceIdA(info, &data, inst, sizeof(inst), NULL)) continue;
-        if (!strstr(inst, "VID_04C5&PID_1656")) continue;
-        const char *last_bs = strrchr(inst, '\\');
-        const char *ser = last_bs ? last_bs + 1 : "";
-        if (serial_hint && serial_hint[0] && ser[0] && _stricmp(ser, serial_hint) != 0) continue;
+    if (info != INVALID_HANDLE_VALUE) {
+        SP_DEVINFO_DATA data;
+        data.cbSize = sizeof(data);
+        for (DWORD i = 0; SetupDiEnumDeviceInfo(info, i, &data) && count < cap; ++i) {
+            char inst[256] = { 0 };
+            if (!SetupDiGetDeviceInstanceIdA(info, &data, inst, sizeof(inst), NULL)) continue;
+            if (!strstr(inst, "VID_04C5&PID_1656")) continue;
+            const char *last_bs = strrchr(inst, '\\');
+            const char *ser = last_bs ? last_bs + 1 : "";
 
-        HKEY hkey = SetupDiOpenDevRegKey(info, &data, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
-        if (hkey != INVALID_HANDLE_VALUE) {
-            DWORD sz = (DWORD)com_cap, type = 0;
-            if (RegQueryValueExA(hkey, "PortName", NULL, &type, (LPBYTE)com_out, &sz) == ERROR_SUCCESS) {
-                q_strlcpy(serial_out, ser[0] ? ser : (serial_hint ? serial_hint : ""), ser_cap);
-                found = 0;
+            q_usb_dev_t *it = &out[count++];
+            memset(it, 0, sizeof(*it));
+            it->pid = QUADERNO_USB_PID_SERIAL;
+            it->link = -1;
+            q_strlcpy(it->serial, ser, sizeof(it->serial));
+
+            HKEY hkey = SetupDiOpenDevRegKey(info, &data, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+            if (hkey != INVALID_HANDLE_VALUE) {
+                DWORD sz = (DWORD)sizeof(it->tty), type = 0;
+                if (RegQueryValueExA(hkey, "PortName", NULL, &type, (LPBYTE)it->tty, &sz) != ERROR_SUCCESS)
+                    it->tty[0] = '\0';
+                RegCloseKey(hkey);
             }
-            RegCloseKey(hkey);
         }
-        if (found == 0) break;
+        SetupDiDestroyDeviceInfoList(info);
     }
-    SetupDiDestroyDeviceInfoList(info);
-    return found;
+
+    /* 2. RNDIS network adapters (PID 1657) */
+    info = SetupDiGetClassDevsA(&GUID_DEVCLASS_NET, "USB", NULL, DIGCF_PRESENT);
+    if (info != INVALID_HANDLE_VALUE) {
+        SP_DEVINFO_DATA data;
+        data.cbSize = sizeof(data);
+        for (DWORD i = 0; SetupDiEnumDeviceInfo(info, i, &data) && count < cap; ++i) {
+            char inst[256] = { 0 };
+            if (!SetupDiGetDeviceInstanceIdA(info, &data, inst, sizeof(inst), NULL)) continue;
+            if (!strstr(inst, "VID_04C5&PID_1657")) continue;
+            const char *last_bs = strrchr(inst, '\\');
+            const char *ser = last_bs ? last_bs + 1 : "";
+
+            q_usb_dev_t *it = &out[count++];
+            memset(it, 0, sizeof(*it));
+            it->pid = QUADERNO_USB_PID_ETHERNET;
+            it->link = -1;
+            q_strlcpy(it->serial, ser, sizeof(it->serial));
+        }
+        SetupDiDestroyDeviceInfoList(info);
+    }
+    return count;
 }
 
-static int find_rndis_serial(const char *serial_hint, char *serial_out, size_t ser_cap) {
-    HDEVINFO info = SetupDiGetClassDevsA(&GUID_DEVCLASS_NET, "USB", NULL, DIGCF_PRESENT);
-    if (info == INVALID_HANDLE_VALUE) return -1;
-    SP_DEVINFO_DATA data;
-    data.cbSize = sizeof(data);
-    int found = -1;
-    for (DWORD i = 0; SetupDiEnumDeviceInfo(info, i, &data); ++i) {
-        char inst[256] = { 0 };
-        if (!SetupDiGetDeviceInstanceIdA(info, &data, inst, sizeof(inst), NULL)) continue;
-        if (!strstr(inst, "VID_04C5&PID_1657")) continue;
-        const char *last_bs = strrchr(inst, '\\');
-        const char *ser = last_bs ? last_bs + 1 : "";
-        if (!ser[0]) continue;
-        if (serial_hint && serial_hint[0] && _stricmp(ser, serial_hint) != 0) continue;
-        q_strlcpy(serial_out, ser, ser_cap);
-        found = 0;
-        break;
-    }
-    SetupDiDestroyDeviceInfoList(info);
-    return found;
-}
-
-static int find_rndis_addr(const char *ip, char *addr_out, size_t addr_cap) {
+static int probe_win32_rndis(const char *serial_hint, const char *ip,
+                             char *addr_out, size_t addr_cap) {
+    (void)serial_hint;
+    ensure_winsock();
     ULONG sz = 32768;
     PIP_ADAPTER_ADDRESSES addrs = (PIP_ADAPTER_ADDRESSES)malloc(sz);
     if (!addrs) return -1;
@@ -121,8 +134,7 @@ static int find_rndis_addr(const char *ip, char *addr_out, size_t addr_cap) {
         char scoped[128];
         snprintf(scoped, sizeof(scoped), "%s%%%lu", ip, (unsigned long)a->Ipv6IfIndex);
         if (q_probe_tcp(scoped, QUADERNO_HTTPS_PORT, Q_USB_PROBE_TIMEOUT_MS)) {
-            q_strlcpy(addr_out, scoped, addr_cap);
-            found = 0;
+            if (q_copy_cstr(scoped, addr_out, addr_cap) == QUADERNO_OK) found = 0;
             break;
         }
     }
@@ -130,57 +142,18 @@ static int find_rndis_addr(const char *ip, char *addr_out, size_t addr_cap) {
     return found;
 }
 
-static int usb_win32_discover(void *ctx, const char *serial_hint,
-                              char *addr_out, size_t addr_cap, int timeout_ms,
-                              char *err_out, size_t err_cap) {
-    (void)ctx;
-    WSADATA wd;
-    WSAStartup(MAKEWORD(2, 2), &wd);
+static const q_os_usb_driver_t kWin32UsbDriver = {
+    "usb-win32",
+    "Windows",
+    NULL,
+    1,
+    list_win32_usb,
+    switch_com_rndis,
+    NULL,
+    probe_win32_rndis
+};
 
-    char com[32] = { 0 }, serial[64] = { 0 };
-    if (serial_hint) q_strlcpy(serial, serial_hint, sizeof(serial));
-    int switched = 0;
-    if (find_serial_com_port(serial_hint, com, sizeof(com), serial, sizeof(serial)) == 0) {
-        switch_com_rndis(com);
-        switched = 1;
-    } else if (!serial[0]) {
-        find_rndis_serial(serial_hint, serial, sizeof(serial));
-    }
-    if (!serial[0]) {
-        q_strlcpy(err_out, "no QUADERNO found on USB (VID 04C5, PID 1656/1657)", err_cap);
-        return QUADERNO_ERR_DEVICE_NOT_FOUND;
-    }
-    char ip[64];
-    if (quaderno_ipv6_from_serial(serial, ip, sizeof(ip)) != 0) {
-        q_strlcpy(err_out, "QUADERNO serial is not numeric", err_cap);
-        return QUADERNO_ERR_DEVICE_NOT_FOUND;
-    }
-
-    int budget = q_usb_answer_budget_ms(switched, timeout_ms);
-    int64_t deadline = q_now_ms() + budget;
-    int64_t next_switch = q_now_ms() + Q_USB_SWITCH_RESEND_MS;
-    while (q_now_ms() < deadline) {
-        if (find_rndis_addr(ip, addr_out, addr_cap) == 0) return 0;
-        if (q_now_ms() >= next_switch
-            && find_serial_com_port(serial, com, sizeof(com), serial, sizeof(serial)) == 0) {
-            switch_com_rndis(com);
-            next_switch = q_now_ms() + Q_USB_SWITCH_RESEND_MS;
-        }
-        q_sleep_ms(Q_USB_POLL_INTERVAL_MS);
-    }
-    q_strlcpy(err_out, "QUADERNO did not answer over RNDIS on port 8443", err_cap);
-    return QUADERNO_ERR_UNREACHABLE;
-}
-
-static void usb_win32_destroy(void *ctx) { free(ctx); }
-
-quaderno_discovery_t *quaderno_discovery_usb_new(void) {
-    quaderno_discovery_t *d = calloc(1, sizeof(*d));
-    if (!d) return NULL;
-    d->name = "usb-win32";
-    d->ctx = d;
-    d->discover = usb_win32_discover;
-    d->destroy = usb_win32_destroy;
-    return d;
+const q_os_usb_driver_t *q_os_usb_driver(void) {
+    return &kWin32UsbDriver;
 }
 #endif

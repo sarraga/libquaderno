@@ -31,20 +31,23 @@
                                   |
 +---------------------------------v---------------------------------+
 |  Core Protocol (src/core/)                                        |
-|   client.c   — session lifecycle, nonce-sign auth, cookie cache   |
-|   pairing.c  — 4-step RFC 3526 DH + PIN pairing (:8080)           |
-|   api.c      — REST v2.1 endpoints, pagination, 8 MiB uploads     |
-|   http.c     — HTTP/1.1 keep-alive, chunked/streaming, 401 retry  |
-|   crypto.c   — OpenSSL 3 EVP/BN crypto & OPENSSL_cleanse()        |
-|   credentials.c — atomic 0700/0600 credential persistence         |
+|   client.c       — encapsulated session, auth, safe retry/401     |
+|   pairing.c      — 4-step RFC 3526 DH + PIN pairing (:8080)       |
+|   api_transfer.c — streaming downloads & 8 MiB chunked uploads    |
+|   api_docs.c     — resolve, O(N) paginated list/search, CRUD      |
+|   api_viewer.c   — viewer controls, preset marks, note templates  |
+|   api_system.c   — telemetry, configs, Wi-Fi, certs, firmware     |
+|   http.c         — pure HTTP/1.1 wire client (chunked/streaming)  |
+|   crypto.c       — OpenSSL 3 EVP/BN crypto & OPENSSL_cleanse()    |
+|   credentials.c  — atomic 0700/0600 credential persistence        |
 +----------------+--------------------------------+-----------------+
                  | quaderno_transport_t           | quaderno_discovery_t
                  v                                v
-+----------------+--------------+  +--------------+-----------------+
-|  transport_openssl.c          |  |  discovery.c                   |
-|  TLS 1.2+ with leaf X.509 DER |  |  usb_{macos,linux,win32}.c     |
-|  certificate pinning (:8443)  |  |  mdns_udp.c (Bonjour/Avahi/UDP)|
-+-------------------------------+  +--------------------------------+
++----------------+--------------+  +--------------+---------------------+
+|  transport_openssl.c          |  |  discovery.c + usb_common.c        |
+|  TLS 1.2+ with leaf X.509 DER |  |  usb_{macos,linux,bsd,win32}.c     |
+|  certificate pinning (:8443)  |  |  mdns_{discover,platform,udp}.c    |
++-------------------------------+  +------------------------------------+
 ```
 
 ### Key Security Properties
@@ -125,9 +128,9 @@ static int prompt_pin(char *pin_out, size_t pin_cap, void *userdata) {
 }
 
 int main(void) {
-    quaderno_options_t opts = {
-        .conn_mode = QUADERNO_CONN_AUTO, /* USB first, then Wi-Fi mDNS */
-    };
+    quaderno_options_t opts;
+    quaderno_options_init(&opts);
+    opts.conn_mode = QUADERNO_CONN_AUTO; /* USB first, then Wi-Fi mDNS */
     quaderno_error_t err;
     quaderno_err_t rc = quaderno_pair(&opts, prompt_pin, NULL, /*force=*/0, &err);
     if (rc != QUADERNO_OK) {
@@ -158,13 +161,13 @@ int main(void) {
 ### Connecting with Explicit Overrides
 
 ```c
-quaderno_options_t opts = {
-    .addr        = NULL,               /* auto-discover */
-    .conn_mode   = QUADERNO_CONN_AUTO,
-    .config_dir  = "/path/to/creds",   /* NULL = OS default */
-    .serial_hint = "850000302014492",  /* disambiguate if >1 QUADERNO */
-    .timeout_ms  = 15000,
-};
+quaderno_options_t opts;
+quaderno_options_init(&opts);
+opts.addr        = NULL;               /* auto-discover */
+opts.conn_mode   = QUADERNO_CONN_AUTO;
+opts.config_dir  = "/path/to/creds";   /* NULL = OS default */
+opts.serial_hint = "850000302014492";  /* disambiguate if >1 QUADERNO */
+opts.timeout_ms  = 15000;
 quaderno_error_t err;
 quaderno_t *dev = quaderno_connect(&opts, &err);
 if (!dev) {
@@ -178,10 +181,12 @@ quaderno_free(dev);
 
 ### Pre-Auth Device Info (No Credentials Required)
 
-Use `quaderno_new()` (which does not authenticate) to call the port `8080` info endpoints:
+Use `quaderno_new()` (which does not authenticate) to call the port `8080` info endpoints (calling authenticated endpoints before `quaderno_authenticate()` fails immediately with `QUADERNO_ERR_AUTH`):
 
 ```c
-quaderno_options_t opts = { .conn_mode = QUADERNO_CONN_AUTO };
+quaderno_options_t opts;
+quaderno_options_init(&opts);
+opts.conn_mode = QUADERNO_CONN_AUTO;
 quaderno_error_t err;
 quaderno_t *dev = quaderno_new(&opts, &err);
 if (dev) {
@@ -221,8 +226,8 @@ if (rc != QUADERNO_OK) {
 
 ### Automatic Recovery Built Into `libquaderno`
 
-- **Keep-alive drops**: If an existing keep-alive socket drops mid-request, `qhttp_call()` closes it and retries once on a fresh TCP/TLS connection.
-- **30-minute session expiry**: If any authenticated call receives HTTP `401`, `qhttp_call()` automatically re-runs `quaderno_authenticate()` once and replays the request.
+- **Safe keep-alive drops**: If a *reused* keep-alive socket drops before any response body bytes are streamed on an idempotent method (`GET`/`HEAD`/`PUT`/`DELETE`), `client.c` closes it and retries once on a fresh TCP/TLS connection. Mid-stream drops, write-callback aborts (`QUADERNO_ERR_IO`), and non-idempotent `POST` requests are **never** retried.
+- **30-minute session expiry**: If any authenticated call receives HTTP `401`, `client.c` automatically re-runs `quaderno_authenticate()` once and replays the request.
 - **Stale cached Wi-Fi IP**: If `quaderno_connect()` hits `QUADERNO_ERR_CERT` on a cached Wi-Fi IP (e.g. DHCP lease reassigned to another host), it clears `wifi_addr.dat` automatically.
 
 ---
@@ -250,13 +255,13 @@ if (quaderno_list_folder(dev, "root", 1, "entry_name_asc", NULL, &list) == QUADE
 }
 
 /* Full-text search inside a specific folder */
-quaderno_search_opts_t sopts = {
-    .target           = "document_body",
-    .entry_type       = "documents",
-    .origin_folder_id = "root",
-    .limit            = 50,
-    .use_v2           = 1,
-};
+quaderno_search_opts_t sopts;
+quaderno_search_opts_init(&sopts);
+sopts.target           = "document_body";
+sopts.entry_type       = "documents";
+sopts.origin_folder_id = "root";
+sopts.limit            = 50;
+sopts.use_v2           = 1;
 if (quaderno_search(dev, "architecture", &sopts, &list) == QUADERNO_OK) {
     printf("Matched %zu documents\n", list.count);
     quaderno_entry_list_free(&list);
@@ -451,11 +456,11 @@ quaderno::pair(opts, []() -> std::optional<std::string> {
 
 1. Embed `quaderno_transport_t vtable;` as the first member of your context struct so a single `free(ctx)` frees both the context and the vtable.
 2. Implement `connect`, `send`, `recv`, `close`, and `destroy`.
-   - `connect()` must return `0` on success, `-2` on TLS pin mismatch, or `-1` on other failure.
+   - `connect()` must return `quaderno_transport_rc_t`: `QUADERNO_TRANSPORT_OK` (`0`), `QUADERNO_TRANSPORT_ERR_CERT_PIN` (`-2`) on TLS pin mismatch, or `QUADERNO_TRANSPORT_ERR` (`-1`) on other failure.
    - `recv()` must return `> 0` bytes read, `0` on clean EOF, or `-1` on error.
-3. Pass `&my_ctx->vtable` in `opts.transport`.
-   - **Ownership with `quaderno_new()` / `quaderno_connect()`**: Transferred immediately! The library always calls `close()` + `destroy()` even if `quaderno_new()` fails early.
-   - **Ownership with `quaderno_register()` / `quaderno_pair()`**: Caller retains ownership and calls `destroy()` after pairing returns.
+3. Pass `&my_ctx->vtable` in `opts.transport` (and optionally a custom `quaderno_discovery_t *` in `opts.discovery`).
+   - **Uniform ownership with `quaderno_new()`, `quaderno_connect()`, and `quaderno_pair()`**: Transferred immediately! The library always calls `close()` + `destroy()` on `opts.transport` and `destroy()` on `opts.discovery`, even if the call fails early. `quaderno_pair()` also runs its post-pairing HTTPS + certificate-pin verification through the injected `opts.transport`.
+   - **Low-level `quaderno_register()` & `quaderno_discover_ex()`**: Caller retains ownership of `transport` / `discovery` and destroys them after the call returns.
 
 See [tests/test_libquaderno.c](../tests/test_libquaderno.c) for a complete in-memory HTTP/1.1 mock transport covering pairing, TLS pinning, 401 re-auth, chunked uploads, and protocol error injection.
 

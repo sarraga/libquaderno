@@ -92,6 +92,9 @@ struct MockState {
             resp_body = R"({"orientation":"portlait","view_mode":"single","views":[{"entry_id":"doc-1","title":"Test","current_page":"2","total_page":"5"}]})";
         } else if (method == "GET" && path == "/viewer/status/preset_marks") {
             resp_body = R"({"pattern_list":[{"pattern":"star"},{"pattern":"asterisk"}]})";
+        } else if (method == "POST" && path == "/folders" && body.find("DupFolder") != std::string::npos) {
+            status = 400; status_text = "Bad Request";
+            resp_body = R"({"error_code":"40007","message":"conflict"})";
         } else if (method == "POST" && path == "/folders") {
             resp_body = R"({"folder_id":"f-new"})";
         } else if (method == "DELETE" && path == "/folders/f-new") {
@@ -104,6 +107,9 @@ struct MockState {
         } else if (method == "DELETE" && path == "/documents/locked-1") {
             status = 423; status_text = "Locked";
             resp_body = R"({"error_code":"42300","message":"open in viewer"})";
+        } else if (method == "GET" && path == "/err/wifi-off") {
+            status = 403; status_text = "Forbidden";
+            resp_body = R"({"error_code":"40304","message":"Wi-Fi is off"})";
         } else {
             status = 500; status_text = "Unexpected";
             resp_body = R"({"error_code":"50000","message":"unexpected route"})";
@@ -124,7 +130,10 @@ struct MockTransport {
     MockState state;
 };
 
-int mock_connect(void *, const char *, uint16_t, int, const uint8_t *, size_t, int) { return 0; }
+quaderno_transport_rc_t mock_connect(void *, const char *, uint16_t, int,
+                                     const uint8_t *, size_t, int) {
+    return QUADERNO_TRANSPORT_OK;
+}
 
 quaderno_ssize_t mock_send(void *ctx, const void *buf, size_t len) {
     auto *mt = static_cast<MockTransport *>(ctx);
@@ -181,6 +190,7 @@ int main() {
     auto *t = make_mock_transport();
 
     quaderno_options_t opts{};
+    quaderno_options_init(&opts);
     opts.addr = "127.0.0.1";
     opts.conn_mode = QUADERNO_CONN_DIRECT;
     opts.client_id = "cpp-client-id";
@@ -197,6 +207,7 @@ int main() {
     assert(entry.id == "doc-1");
     assert(entry.relpath() == "Notes/test.pdf");
     assert(entry.is_document());
+    assert(entry.kind == quaderno::EntryType::Document);
     assert(entry.file_size == 42);
     assert(entry.total_pages == 5);
     assert(entry.current_page == 2);
@@ -235,7 +246,7 @@ int main() {
     assert(wifi.ssid == "HomeWiFi" && wifi.state == "connected");
 
     auto vw = dev.current_viewing();
-    assert(vw.orientation == "portlait" && vw.views.size() == 1 && vw.views[0].current_page == 2);
+    assert(vw.orientation == "portrait" && vw.views.size() == 1 && vw.views[0].current_page == 2);
 
     auto marks = dev.preset_marks();
     assert(marks.size() == 2 && marks[0] == "star" && marks[1] == "asterisk");
@@ -245,12 +256,14 @@ int main() {
     auto shot = dev.screenshot("png");
     assert(std::string(shot.begin(), shot.end()) == "PNG-CPP");
 
-    // Typed exception hierarchy checks
+    // Typed LSP exception hierarchy checks (all HTTP domain errors inherit RequestError)
     bool caught_404 = false;
     try {
         (void)dev.resolve("missing.pdf", false);
     } catch (const quaderno::NotFoundError &e) {
         caught_404 = (e.code == QUADERNO_ERR_NOT_FOUND && e.http_status == 404 && e.device_code == "40400");
+        const quaderno::RequestError &as_req = e;
+        assert(as_req.http_status == 404);
     }
     assert(caught_404);
 
@@ -259,17 +272,43 @@ int main() {
         dev.delete_document("locked-1");
     } catch (const quaderno::LockedError &e) {
         caught_locked = (e.code == QUADERNO_ERR_LOCKED && e.http_status == 423);
+        const quaderno::RequestError &as_req = e;
+        assert(as_req.http_status == 423);
     }
     assert(caught_locked);
 
+    bool caught_exists_as_req = false;
+    try {
+        (void)dev.create_folder("root", "DupFolder");
+    } catch (const quaderno::RequestError &e) {
+        caught_exists_as_req = (dynamic_cast<const quaderno::ExistsError *>(&e) != nullptr
+                                && e.code == QUADERNO_ERR_EXISTS);
+    }
+    assert(caught_exists_as_req);
+
+    bool caught_wifi_off = false;
+    try {
+        (void)dev.request_json("GET", "/err/wifi-off");
+    } catch (const quaderno::WifiOffError &e) {
+        const quaderno::RequestError &as_req = e;
+        caught_wifi_off = (as_req.code == QUADERNO_ERR_WIFI_OFF && as_req.device_code == "40304");
+    }
+    assert(caught_wifi_off);
+
     // Free utility helpers
+    assert(quaderno::norm_remote_path("") == "Document");
+    assert(quaderno::norm_remote_path("/Books/Sailing/") == "Document/Books/Sailing");
     assert(quaderno::ipv6_from_serial("850000302014492") == "fe80::00e3:87ff:fe38:c266");
     assert(quaderno::is_wifi_addr("192.168.1.42"));
     assert(!quaderno::is_wifi_addr("127.0.0.1"));
     assert(quaderno::decode_ssid("SG9tZVdpRmk=") == "HomeWiFi");
     assert(quaderno::safe_local_name("Notes.pdf"));
     assert(!quaderno::safe_local_name("../evil.pdf"));
-    assert(quaderno::sanitize_terminal("A\x1b[31mB").find('\x1b') == std::string::npos);
+    std::string with_nul("A\0B\x1b[31mC", 9);
+    std::string sanitized = quaderno::sanitize_terminal(with_nul);
+    assert(sanitized.find('\0') == std::string::npos);
+    assert(sanitized.find('\x1b') == std::string::npos);
+    assert(sanitized.find("\\x00") != std::string::npos);
 
     // Move semantics & moved-from safety check
     quaderno::Device moved = std::move(dev);

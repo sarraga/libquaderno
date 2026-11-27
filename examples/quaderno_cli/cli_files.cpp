@@ -217,19 +217,16 @@ static bool upload_one_pdf(quaderno::Device &dev, const quaderno::Entry &folder,
     vlog("uploading " + local_path.string() + " -> " + remote_path);
     try {
         dev.upload_file(folder.id, remote_name, local_path.string());
-    } catch (const quaderno::Error &e) {
-        if (e.http_status == 400 && e.device_code == "40007") {
-            existing_names.insert(remote_name);
-            if (skip_on_exists) {
-                std::cerr << tty_safe("skip " + remote_path + ": already exists", true) << "\n";
-                return true;
-            }
-            std::cerr << tty_safe("put: " + remote_path
-                                  + " already exists on the device (use 'qd replace' to overwrite)", true)
-                      << "\n";
-            return false;
+    } catch (const quaderno::ExistsError &) {
+        existing_names.insert(remote_name);
+        if (skip_on_exists) {
+            std::cerr << tty_safe("skip " + remote_path + ": already exists", true) << "\n";
+            return true;
         }
-        throw;
+        std::cerr << tty_safe("put: " + remote_path
+                              + " already exists on the device (use 'qd replace' to overwrite)", true)
+                  << "\n";
+        return false;
     }
     existing_names.insert(remote_name);
     std::cout << tty_safe("uploaded " + remote_path) << "\n";
@@ -264,101 +261,98 @@ static void upload_local_dir(quaderno::Device &dev, const fs::path &local_dir,
     }
 }
 
-int cmd_put(quaderno::Device &dev, const CmdArgs &args) {
+struct PutArgs {
     bool recursive = false;
     bool dest_explicit = false;
     std::string dest = "Document";
     std::vector<std::string> locals;
+};
 
+static PutArgs parse_put_args(const CmdArgs &args) {
+    PutArgs out;
     for (size_t i = 0; i < args.size(); ++i) {
         const auto &a = args[i];
         if (a == "-r" || a == "--recursive") {
-            recursive = true;
+            out.recursive = true;
         } else if (a == "-d" || a == "--dest") {
             if (i + 1 >= args.size()) {
                 throw UsageError("put: " + a + " requires a destination path");
             }
-            dest = args[++i];
-            dest_explicit = true;
+            out.dest = args[++i];
+            out.dest_explicit = true;
         } else if (!a.empty() && a[0] == '-') {
             throw UsageError("put: unknown option " + a);
         } else {
-            locals.push_back(a);
+            out.locals.push_back(a);
         }
     }
-    if (locals.empty()) throw UsageError("put: at least one local file/directory is required");
-
-    /* If -d was omitted and the final positional argument does not exist locally
-     * and does not look like a PDF filename, check whether it names a remote folder
-     * (supporting `qd put file.pdf Books/Sailing` and catching typos before uploading). */
-    std::optional<quaderno::Entry> resolved_dest;
-    bool dest_resolved = false;
-    if (!dest_explicit && locals.size() >= 2) {
-        const std::string &last = locals.back();
-        fs::path last_path(last);
-        std::error_code ec;
-        if (!fs::exists(last_path, ec) && !has_pdf_ext(last_path)) {
-            std::string norm_cand = norm_remote_path(last);
-            auto remote_cand = dev.try_resolve(norm_cand, true);
-            if (remote_cand && remote_cand->is_folder()) {
-                vlog("using trailing remote folder '" + norm_cand + "' as destination");
-                dest = last;
-                resolved_dest = std::move(remote_cand);
-                dest_resolved = true;
-                locals.pop_back();
-            } else if (remote_cand && !remote_cand->is_folder()) {
-                std::cerr << tty_safe("put: " + norm_cand
-                                      + " exists on the device and is not a folder", true) << "\n";
-                return EXIT_ERROR;
-            } else {
-                std::string msg = "put: '" + last
-                                + "' is neither a local file nor an existing device folder\n  "
-                                + format_missing_folder_error(dev, norm_cand, false)
-                                + "\n  (tip: pass '-d FOLDER' to specify a remote destination folder)";
-                std::cerr << tty_safe(msg, true) << "\n";
-                return EXIT_ERROR;
-            }
-        }
+    if (out.locals.empty()) {
+        throw UsageError("put: at least one local file/directory is required");
     }
+    return out;
+}
 
-    /* Validate all local paths upfront so a missing/invalid argument never causes
-     * earlier files to be silently uploaded into the wrong folder. */
-    for (size_t i = 0; i < locals.size(); ++i) {
-        const std::string &loc = locals[i];
+static bool validate_put_locals(quaderno::Device &dev, const PutArgs &pa) {
+    for (size_t i = 0; i < pa.locals.size(); ++i) {
+        const std::string &loc = pa.locals[i];
         fs::path p(loc);
         std::error_code ec;
-        bool is_last_trailing = (!dest_explicit && locals.size() >= 2 && i + 1 == locals.size());
+        bool is_trailing_without_d = (!pa.dest_explicit && pa.locals.size() >= 2
+                                      && i + 1 == pa.locals.size());
         if (!fs::exists(p, ec)) {
             std::string msg = "put: local file not found: " + loc;
-            if (is_last_trailing && has_pdf_ext(p)) {
-                msg += " (to upload under a new remote name, pass -d " + loc + ")";
+            if (is_trailing_without_d) {
+                if (has_pdf_ext(p)) {
+                    msg += "\n  (to upload under a new remote name, pass '-d " + loc + "')";
+                } else {
+                    std::string norm_cand = norm_remote_path(loc);
+                    std::optional<quaderno::Entry> remote_cand;
+                    try {
+                        remote_cand = dev.try_resolve(norm_cand, true);
+                    } catch (const quaderno::Error &) {}
+                    if (remote_cand && remote_cand->is_folder()) {
+                        msg += "\n  (hint: '" + norm_cand
+                            + "' is a folder on the device; pass '-d " + loc + "' to upload into it)";
+                    } else {
+                        msg += "\n  (to specify a remote destination folder, pass '-d FOLDER' — "
+                            + format_missing_folder_error(dev, norm_cand, false) + ")";
+                    }
+                }
             }
             std::cerr << tty_safe(msg, true) << "\n";
-            return EXIT_ERROR;
+            return false;
         }
         if (fs::is_directory(p, ec)) {
-            if (!recursive) {
+            if (!pa.recursive) {
                 std::string msg = "put: '" + loc + "' is a local directory (pass -r to upload directories";
-                if (is_last_trailing) {
-                    msg += ", or -d " + loc + " to upload into remote folder " + loc;
+                if (is_trailing_without_d) {
+                    msg += ", or '-d " + loc + "' to upload into remote folder " + loc;
                 }
                 msg += ")";
                 std::cerr << tty_safe(msg, true) << "\n";
-                return EXIT_ERROR;
+                return false;
             }
         } else if (!fs::is_regular_file(p, ec)) {
             std::cerr << tty_safe("put: not a regular file: " + loc, true) << "\n";
-            return EXIT_ERROR;
+            return false;
         } else if (!has_pdf_ext(p)) {
             std::cerr << tty_safe("put: rejecting non-PDF file: " + loc, true) << "\n";
-            return EXIT_ERROR;
+            return false;
         }
     }
+    return true;
+}
 
-    std::string norm_dest = norm_remote_path(dest);
-    if (!dest_resolved) {
-        resolved_dest = dev.try_resolve(norm_dest, true);
+int cmd_put(quaderno::Device &dev, const CmdArgs &args) {
+    PutArgs pa = parse_put_args(args);
+
+    /* Validate all local inputs upfront before touching remote state. */
+    if (!validate_put_locals(dev, pa)) {
+        return EXIT_ERROR;
     }
+
+    std::string norm_dest = norm_remote_path(pa.dest);
+    auto resolved_dest = dev.try_resolve(norm_dest, true);
 
     if (resolved_dest && !resolved_dest->is_folder()) {
         std::cerr << tty_safe("put: " + norm_dest
@@ -370,8 +364,8 @@ int cmd_put(quaderno::Device &dev, const CmdArgs &args) {
     int failures = 0;
 
     if (!resolved_dest) {
-        if (locals.size() == 1) {
-            fs::path p(locals[0]);
+        if (pa.locals.size() == 1) {
+            fs::path p(pa.locals[0]);
             std::error_code ec;
             if (fs::is_directory(p, ec)) {
                 upload_local_dir(dev, p, norm_dest, failures);
@@ -392,14 +386,14 @@ int cmd_put(quaderno::Device &dev, const CmdArgs &args) {
                 return failures > 0 ? EXIT_ERROR : EXIT_OK;
             }
         }
-        std::cerr << tty_safe("put: " + format_missing_folder_error(dev, norm_dest, locals.size() == 1),
+        std::cerr << tty_safe("put: " + format_missing_folder_error(dev, norm_dest, pa.locals.size() == 1),
                               true) << "\n";
         return EXIT_ERROR;
     }
 
     /* Destination is an existing remote folder. */
     std::set<std::string> existing_names = list_existing_names(dev, resolved_dest->id);
-    for (const auto &loc : locals) {
+    for (const auto &loc : pa.locals) {
         fs::path p(loc);
         std::error_code ec;
         if (fs::is_directory(p, ec)) {
@@ -671,6 +665,7 @@ int cmd_search(quaderno::Device &dev, const CmdArgs &args) {
     if (!origin_folder.empty()) origin_id = dev.resolve(norm_remote_path(origin_folder), true).id;
 
     quaderno_search_opts_t opts{};
+    quaderno_search_opts_init(&opts);
     opts.target = wire_target.c_str();
     opts.entry_type = wire_etype.c_str();
     opts.annotation_type = wire_annot.empty() ? nullptr : wire_annot.c_str();

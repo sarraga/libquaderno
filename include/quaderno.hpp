@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * quaderno.hpp — Optional header-only C++17 RAII wrapper over libquaderno (quaderno.h).
+ * quaderno.hpp — Header-only C++17 RAII wrapper over libquaderno v2.0 (quaderno.h).
  *
- * Mirrors sarraga/quaderno 1.0.0: typed exception hierarchy, full Web API v2.1
- * coverage, hardened Wi-Fi/USB discovery, pairing, cycle-safe folder walk, and
- * string/SSID/safety utilities.
+ * Provides a consistent, LSP-compliant exception hierarchy, RAII session handle,
+ * scope-guarded C resource cleanup, fail-closed security helpers, and dynamic
+ * buffer sizing (no silent truncation).
  */
 
 #ifndef QUADERNO_HPP
@@ -71,18 +71,20 @@ struct PinCallbackState {
 
 } // namespace detail
 
-/* --- Exception hierarchy (matches quaderno/errors.py) --------------------------
+/* --- Exception hierarchy -------------------------------------------------------
  *
- * Every C error code (quaderno_err_t) is translated by throw_error() into a
- * typed subclass of quaderno::Error:
+ * Every quaderno_err_t maps to a well-defined Error subclass:
  *
- *   Error (base: carries code, http_status, device_code, what())
- *    |-- ConnectError -> DeviceNotFoundError | SerialModeError | DeviceUnreachableError
- *    |-- AuthError    -> NotPairedError | LoginError | CertificateError
- *    |-- PairingError -> WrongPinError
- *    |-- RequestError -> LockedError | StorageFullError
- *    |-- ProtocolError
- *    +-- NotFoundError
+ *   Error (code, http_status, device_code, what())
+ *    |-- InvalidArgError      (INVALID_ARG)
+ *    |-- IoError              (IO)
+ *    |-- CryptoError          (CRYPTO)
+ *    |-- BufferTooSmallError  (BUFFER_TOO_SMALL)
+ *    |-- ProtocolError        (PROTOCOL)
+ *    |-- ConnectError         -> DeviceNotFoundError | SerialModeError | DeviceUnreachableError
+ *    |-- AuthError            -> NotPairedError | LoginError | CertificateError
+ *    |-- PairingError         -> WrongPinError
+ *    +-- RequestError         -> NotFoundError | ExistsError | WifiOffError | LockedError | StorageFullError
  */
 
 class Error : public std::runtime_error {
@@ -104,6 +106,12 @@ public:
           device_code(std::move(dcode)) {}
 };
 
+class InvalidArgError : public Error { public: using Error::Error; };
+class IoError : public Error { public: using Error::Error; };
+class CryptoError : public Error { public: using Error::Error; };
+class BufferTooSmallError : public Error { public: using Error::Error; };
+class ProtocolError : public Error { public: using Error::Error; };
+
 class ConnectError : public Error { public: using Error::Error; };
 class DeviceNotFoundError : public ConnectError { public: using ConnectError::ConnectError; };
 class SerialModeError : public ConnectError { public: using ConnectError::ConnectError; };
@@ -118,14 +126,19 @@ class PairingError : public Error { public: using Error::Error; };
 class WrongPinError : public PairingError { public: using PairingError::PairingError; };
 
 class RequestError : public Error { public: using Error::Error; };
+class NotFoundError : public RequestError { public: using RequestError::RequestError; };
+class ExistsError : public RequestError { public: using RequestError::RequestError; };
+class WifiOffError : public RequestError { public: using RequestError::RequestError; };
 class LockedError : public RequestError { public: using RequestError::RequestError; };
 class StorageFullError : public RequestError { public: using RequestError::RequestError; };
 
-class ProtocolError : public Error { public: using Error::Error; };
-class NotFoundError : public Error { public: using Error::Error; };
-
 [[noreturn]] inline void throw_error(const quaderno_error_t &e) {
     switch (e.code) {
+        case QUADERNO_ERR_INVALID_ARG:      throw InvalidArgError(e);
+        case QUADERNO_ERR_IO:               throw IoError(e);
+        case QUADERNO_ERR_CRYPTO:           throw CryptoError(e);
+        case QUADERNO_ERR_BUFFER_TOO_SMALL: throw BufferTooSmallError(e);
+        case QUADERNO_ERR_PROTOCOL:         throw ProtocolError(e);
         case QUADERNO_ERR_DEVICE_NOT_FOUND: throw DeviceNotFoundError(e);
         case QUADERNO_ERR_SERIAL_MODE:      throw SerialModeError(e);
         case QUADERNO_ERR_UNREACHABLE:      throw DeviceUnreachableError(e);
@@ -134,22 +147,26 @@ class NotFoundError : public Error { public: using Error::Error; };
         case QUADERNO_ERR_CERT:             throw CertificateError(e);
         case QUADERNO_ERR_PAIRING:          throw PairingError(e);
         case QUADERNO_ERR_WRONG_PIN:        throw WrongPinError(e);
+        case QUADERNO_ERR_NOT_FOUND:        throw NotFoundError(e);
+        case QUADERNO_ERR_EXISTS:           throw ExistsError(e);
+        case QUADERNO_ERR_WIFI_OFF:         throw WifiOffError(e);
         case QUADERNO_ERR_LOCKED:           throw LockedError(e);
         case QUADERNO_ERR_STORAGE_FULL:     throw StorageFullError(e);
         case QUADERNO_ERR_HTTP:             throw RequestError(e);
-        case QUADERNO_ERR_PROTOCOL:         throw ProtocolError(e);
-        case QUADERNO_ERR_NOT_FOUND:        throw NotFoundError(e);
         default:                            throw Error(e);
     }
 }
 
 /* --- Data models --------------------------------------------------------------- */
 
+enum class EntryType { Unknown, Document, Folder };
+
 struct Entry {
     std::string id;
     std::string name;
     std::string path;
     std::string type;
+    EntryType kind = EntryType::Unknown;
     std::string parent_id;
     std::string ext_id;
     std::string title;
@@ -164,12 +181,12 @@ struct Entry {
     int total_pages = -1;
     int current_page = -1;
 
-    bool is_folder() const { return type == "folder"; }
-    bool is_document() const { return type == "document"; }
+    bool is_folder() const noexcept { return kind == EntryType::Folder; }
+    bool is_document() const noexcept { return kind == EntryType::Document; }
 
     std::string relpath() const {
-        constexpr const char *kRootPrefix = "Document/";
-        if (path.rfind(kRootPrefix, 0) == 0) return path.substr(9);
+        if (path == "Document") return "";
+        if (path.rfind("Document/", 0) == 0) return path.substr(9);
         return "";
     }
 
@@ -179,6 +196,8 @@ struct Entry {
         if (c.name) e.name = c.name;
         if (c.path) e.path = c.path;
         if (c.type) e.type = c.type;
+        if (e.type == "folder") e.kind = EntryType::Folder;
+        else if (e.type == "document") e.kind = EntryType::Document;
         if (c.parent_id) e.parent_id = c.parent_id;
         if (c.ext_id) e.ext_id = c.ext_id;
         if (c.title) e.title = c.title;
@@ -291,11 +310,11 @@ struct WifiAp {
 };
 
 struct FirmwarePrecheck {
-    std::string battery;
-    std::string image_file;
+    bool battery_ok = false;
+    bool image_file_ok = false;
 
     static FirmwarePrecheck from_c(const quaderno_firmware_precheck_t &c) {
-        return {c.battery, c.image_file};
+        return {c.battery_ok != 0, c.image_file_ok != 0};
     }
 };
 
@@ -323,10 +342,29 @@ struct ConfirmDialog {
 
 /* --- Free utilities, discovery & pairing --------------------------------------- */
 
+inline std::string norm_remote_path(const std::string &raw) {
+    size_t cap = raw.size() + 32;
+    for (int tries = 0; tries < 4; ++tries) {
+        std::string out(cap, '\0');
+        quaderno_err_t rc = quaderno_norm_remote_path(raw.c_str(), out.data(), out.size());
+        if (rc == QUADERNO_OK) {
+            out.resize(std::strlen(out.c_str()));
+            return out;
+        }
+        if (rc == QUADERNO_ERR_BUFFER_TOO_SMALL) {
+            cap *= 2;
+            continue;
+        }
+        throw Error(rc, "failed to normalize remote path");
+    }
+    throw BufferTooSmallError(QUADERNO_ERR_BUFFER_TOO_SMALL, "remote path exceeds limit");
+}
+
 inline std::string ipv6_from_serial(const std::string &serial) {
     char buf[64]{};
-    if (quaderno_ipv6_from_serial(serial.c_str(), buf, sizeof(buf)) != 0) {
-        throw Error(QUADERNO_ERR_INVALID_ARG, "invalid numeric QUADERNO serial: " + serial);
+    quaderno_err_t rc = quaderno_ipv6_from_serial(serial.c_str(), buf, sizeof(buf));
+    if (rc != QUADERNO_OK) {
+        throw InvalidArgError(rc, "invalid numeric QUADERNO serial: " + serial);
     }
     return buf;
 }
@@ -336,21 +374,51 @@ inline bool is_wifi_addr(const std::string &addr) {
 }
 
 inline std::string decode_ssid(const std::string &raw) {
-    std::string out(raw.size() + 64, '\0');
-    if (quaderno_decode_ssid(raw.c_str(), out.data(), out.size()) != 0) return raw;
-    out.resize(std::strlen(out.c_str()));
-    return out;
+    size_t cap = raw.size() + 64;
+    for (int tries = 0; tries < 4; ++tries) {
+        std::string out(cap, '\0');
+        quaderno_err_t rc = quaderno_decode_ssid(raw.c_str(), out.data(), out.size());
+        if (rc == QUADERNO_OK) {
+            out.resize(std::strlen(out.c_str()));
+            return out;
+        }
+        if (rc == QUADERNO_ERR_BUFFER_TOO_SMALL) {
+            cap *= 2;
+            continue;
+        }
+        break;
+    }
+    return raw;
 }
 
 inline bool safe_local_name(const std::string &name) {
     return quaderno_safe_local_name(name.c_str()) != 0;
 }
 
+/** Fail-closed terminal escape sanitizer (never returns raw unsanitized text). */
 inline std::string sanitize_terminal(const std::string &text) {
-    std::string out(text.size() * 4 + 16, '\0');
-    if (quaderno_sanitize_terminal(text.c_str(), out.data(), out.size()) != 0) return text;
-    out.resize(std::strlen(out.c_str()));
-    return out;
+    /* Strip embedded NULs into \x00 before passing C-string to C sanitizer */
+    std::string cleaned;
+    cleaned.reserve(text.size());
+    for (unsigned char c : text) {
+        if (c == '\0') cleaned += "\\x00";
+        else cleaned.push_back(static_cast<char>(c));
+    }
+    size_t cap = cleaned.size() * 4 + 16;
+    for (int tries = 0; tries < 4; ++tries) {
+        std::string out(cap, '\0');
+        quaderno_err_t rc = quaderno_sanitize_terminal(cleaned.c_str(), out.data(), out.size());
+        if (rc == QUADERNO_OK) {
+            out.resize(std::strlen(out.c_str()));
+            return out;
+        }
+        if (rc == QUADERNO_ERR_BUFFER_TOO_SMALL) {
+            cap *= 2;
+            continue;
+        }
+        throw Error(rc, "terminal sanitization failed");
+    }
+    throw BufferTooSmallError(QUADERNO_ERR_BUFFER_TOO_SMALL, "sanitized terminal output too large");
 }
 
 inline std::string default_config_dir() {
@@ -359,35 +427,39 @@ inline std::string default_config_dir() {
 }
 
 /**
- * Discover a reachable QUADERNO device over USB and/or Wi-Fi.
+ * Discover a reachable QUADERNO device over USB, Wi-Fi, or a custom discovery backend.
  *
- * @param mode             Discovery mode (AUTO, USB, or MDNS; DIRECT throws Error).
+ * @param mode             Discovery mode (AUTO, USB, or MDNS; DIRECT throws InvalidArgError).
  * @param serial_hint      Optional device serial to disambiguate multiple devices.
  * @param timeout_ms       Timeout in ms (0 uses backend defaults: USB 15 s, Wi-Fi 5 s).
  * @param cached_wifi_addr Optional cached Wi-Fi IP to probe before browsing mDNS.
  * @param pinned_cert      Optional X.509 DER certificate for TLS 1.2 pin verification.
+ * @param custom_discovery Optional custom discovery backend (caller retains ownership).
  * @return Connectable device address (e.g. "fe80::...%en8" or "192.168.1.42").
- * @throws DeviceNotFoundError, SerialModeError, DeviceUnreachableError, or Error.
+ * @throws DeviceNotFoundError, SerialModeError, DeviceUnreachableError, InvalidArgError, or Error.
  */
 inline std::string discover(quaderno_conn_mode_t mode = QUADERNO_CONN_AUTO,
                             const std::string &serial_hint = "",
                             int timeout_ms = 0,
                             const std::string &cached_wifi_addr = "",
-                            const std::vector<uint8_t> &pinned_cert = {}) {
+                            const std::vector<uint8_t> &pinned_cert = {},
+                            quaderno_discovery_t *custom_discovery = nullptr) {
     quaderno_discover_opts_t opts{};
+    quaderno_discover_opts_init(&opts);
     opts.mode = mode;
     opts.serial_hint = serial_hint.empty() ? nullptr : serial_hint.c_str();
     opts.cached_wifi_addr = cached_wifi_addr.empty() ? nullptr : cached_wifi_addr.c_str();
     opts.pinned_cert_der = pinned_cert.empty() ? nullptr : pinned_cert.data();
     opts.pinned_cert_len = pinned_cert.size();
     opts.timeout_ms = timeout_ms;
+    opts.discovery = custom_discovery;
 
     char addr[256]{};
     char err_msg[256]{};
-    int rc = quaderno_discover_ex(&opts, addr, sizeof(addr), err_msg, sizeof(err_msg));
-    if (rc != 0) {
+    quaderno_err_t rc = quaderno_discover_ex(&opts, addr, sizeof(addr), err_msg, sizeof(err_msg));
+    if (rc != QUADERNO_OK) {
         quaderno_error_t e{};
-        e.code = (rc < 0) ? static_cast<quaderno_err_t>(rc) : QUADERNO_ERR_UNREACHABLE;
+        e.code = rc;
         const char *msg = err_msg[0] ? err_msg : "device discovery failed";
         size_t mlen = std::strlen(msg);
         if (mlen >= sizeof(e.message)) mlen = sizeof(e.message) - 1;
@@ -404,7 +476,9 @@ inline std::string discover(quaderno_conn_mode_t mode = QUADERNO_CONN_AUTO,
  * Exceptions thrown by pin_provider are safely captured across the C callback
  * boundary (no UB unwinding through C frames) and rethrown after C cleanup.
  *
- * @param opts         Pairing options (config_dir, addr, conn_mode, serial_hint, transport).
+ * @param opts         Pairing options (config_dir, addr, conn_mode, serial_hint, transport, discovery).
+ *                     Ownership of opts.transport and opts.discovery (if set) transfers immediately
+ *                     to quaderno_pair() (destroyed even on error), matching Device construction.
  * @param pin_provider Invoked at step 3 to obtain the 8-digit on-screen PIN (return std::nullopt to cancel).
  * @param force        Pass true to overwrite existing credentials in config_dir.
  * @throws WrongPinError, PairingError, AuthError, ConnectError, or any exception from pin_provider.
@@ -425,8 +499,10 @@ inline void pair(const quaderno_options_t &opts,
             return -1;
         }
     };
+    quaderno_options_t local = opts;
+    if (local.struct_size == 0) local.struct_size = sizeof(local);
     quaderno_error_t err{};
-    quaderno_err_t rc = quaderno_pair(&opts, cb, &state, force ? 1 : 0, &err);
+    quaderno_err_t rc = quaderno_pair(&local, cb, &state, force ? 1 : 0, &err);
     if (state.eptr) std::rethrow_exception(state.eptr);
     if (rc != QUADERNO_OK) throw_error(err);
 }
@@ -439,8 +515,8 @@ inline void pair(const quaderno_options_t &opts,
  *     C++ allocations remain leak-free even if std::bad_alloc is thrown.
  *   - Streaming write callbacks catch C++ exceptions into std::exception_ptr
  *     and rethrow cleanly after the C function returns.
- *   - Calling methods on a moved-from Device throws quaderno::Error instead of
- *     dereferencing NULL (check `static_cast<bool>(dev)` if unsure).
+ *   - Calling methods on a moved-from Device throws quaderno::InvalidArgError
+ *     instead of dereferencing NULL (check `static_cast<bool>(dev)` if unsure).
  */
 
 class Device {
@@ -448,15 +524,18 @@ public:
     /**
      * Create (and optionally authenticate) a QUADERNO session.
      *
-     * @param opts      C session options. Ownership of opts.transport (if set) transfers
-     *                  immediately to the underlying C handle even if construction throws.
+     * @param opts      C session options. Ownership of opts.transport and opts.discovery
+     *                  (if set) transfers immediately to the underlying C handle even if
+     *                  construction throws.
      * @param auto_auth True to call quaderno_connect() (authenticates immediately);
      *                  false to call quaderno_new() (defers authentication).
-     * @throws ConnectError, AuthError, CertificateError, or Error on failure.
+     * @throws ConnectError, AuthError, CertificateError, InvalidArgError, or Error on failure.
      */
     explicit Device(const quaderno_options_t &opts, bool auto_auth = true) {
+        quaderno_options_t local = opts;
+        if (local.struct_size == 0) local.struct_size = sizeof(local);
         quaderno_error_t err{};
-        dev_.reset(auto_auth ? quaderno_connect(&opts, &err) : quaderno_new(&opts, &err));
+        dev_.reset(auto_auth ? quaderno_connect(&local, &err) : quaderno_new(&local, &err));
         if (!dev_) throw_error(err);
     }
 
@@ -478,9 +557,9 @@ public:
     void ping() { check(quaderno_ping(dev_.get())); }
 
     std::string api_version() {
-        char buf[64]{};
-        check(quaderno_api_version(dev_.get(), buf, sizeof(buf)));
-        return buf;
+        return fetch_growing_string([&](char *buf, size_t cap) {
+            return quaderno_api_version(dev_.get(), buf, cap);
+        }, 64);
     }
 
     DeviceInfo device_info() {
@@ -490,9 +569,9 @@ public:
     }
 
     std::string serial_number() {
-        char buf[64]{};
-        check(quaderno_serial_number(dev_.get(), buf, sizeof(buf)));
-        return buf;
+        return fetch_growing_string([&](char *buf, size_t cap) {
+            return quaderno_serial_number(dev_.get(), buf, cap);
+        }, 64);
     }
 
     /* --- Lookup, listing, walk & search --- */
@@ -548,7 +627,6 @@ public:
         return out;
     }
 
-    /* Depth-first traversal of a folder tree with cycle protection. */
     std::vector<Entry> walk(const std::string &folder_id = "root", bool v2 = false) {
         std::vector<Entry> out;
         std::unordered_set<std::string> seen;
@@ -768,15 +846,15 @@ public:
     }
 
     FirmwareVersion firmware_version() {
-        char ver[64]{}, model[64]{};
+        char ver[128]{}, model[128]{};
         check(quaderno_firmware_version(dev_.get(), ver, sizeof(ver), model, sizeof(model)));
         return {ver, model};
     }
 
     std::string mac_address() {
-        char buf[64]{};
-        check(quaderno_mac_address(dev_.get(), buf, sizeof(buf)));
-        return buf;
+        return fetch_growing_string([&](char *buf, size_t cap) {
+            return quaderno_mac_address(dev_.get(), buf, cap);
+        }, 64);
     }
 
     std::string document_process_json() {
@@ -799,9 +877,9 @@ public:
     }
 
     std::string get_config(const std::string &key) {
-        char buf[256]{};
-        check(quaderno_get_config(dev_.get(), key.c_str(), buf, sizeof(buf)));
-        return buf;
+        return fetch_growing_string([&](char *buf, size_t cap) {
+            return quaderno_get_config(dev_.get(), key.c_str(), buf, cap);
+        }, 256);
     }
 
     void set_config(const std::string &key, const std::string &value) {
@@ -836,7 +914,9 @@ public:
     }
 
     void wifi_add(const quaderno_wifi_config_t &cfg) {
-        check(quaderno_wifi_add(dev_.get(), &cfg));
+        quaderno_wifi_config_t local = cfg;
+        if (local.struct_size == 0) local.struct_size = sizeof(local);
+        check(quaderno_wifi_add(dev_.get(), &local));
     }
 
     void wifi_delete(const std::string &ssid, const std::string &security) {
@@ -964,6 +1044,25 @@ public:
 private:
     detail::UniqueDevice dev_;
 
+    template <class Fn>
+    std::string fetch_growing_string(Fn fn, size_t initial_cap) const {
+        size_t cap = initial_cap;
+        for (int tries = 0; tries < 5; ++tries) {
+            std::string buf(cap, '\0');
+            quaderno_err_t rc = fn(buf.data(), buf.size());
+            if (rc == QUADERNO_OK) {
+                buf.resize(std::strlen(buf.c_str()));
+                return buf;
+            }
+            if (rc == QUADERNO_ERR_BUFFER_TOO_SMALL) {
+                cap *= 2;
+                continue;
+            }
+            check(rc);
+        }
+        throw BufferTooSmallError(QUADERNO_ERR_BUFFER_TOO_SMALL, "device value exceeds buffer cap");
+    }
+
     static size_t vec_write_cb(const void *data, size_t len, void *ud) noexcept {
         auto *st = static_cast<detail::VecWriteState *>(ud);
         try {
@@ -991,7 +1090,7 @@ private:
         if (rc != QUADERNO_OK) {
             const quaderno_error_t *e = dev_ ? quaderno_last_error(dev_.get()) : nullptr;
             if (e) throw_error(*e);
-            throw Error(rc, dev_ ? "quaderno error" : "invalid or moved-from Device handle");
+            throw InvalidArgError(rc, dev_ ? "quaderno error" : "invalid or moved-from Device handle");
         }
     }
 };

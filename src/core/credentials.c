@@ -23,6 +23,10 @@ static char *join_path(const char *dir, const char *file) {
     qbuf_t b;
     qbuf_init(&b);
     qbuf_append_fmt(&b, "%s/%s", dir, file);
+    if (!qbuf_ok(&b)) {
+        qbuf_free(&b);
+        return NULL;
+    }
     return b.data;
 }
 

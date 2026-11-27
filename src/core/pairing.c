@@ -3,7 +3,7 @@
  * pairing.c — 4-step Diffie-Hellman + PIN pairing protocol over HTTP port 8080.
  */
 
-#include "internal.h"
+#include "session_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -508,21 +508,20 @@ quaderno_err_t quaderno_register(const char *addr, quaderno_pin_cb pin_cb, void 
 static quaderno_err_t resolve_pair_addr(const quaderno_options_t *opts, char *addr_buf,
                                         size_t addr_cap, const char **addr_out,
                                         quaderno_error_t *err) {
-    if (opts && opts->addr) {
+    if (opts->addr && opts->addr[0]) {
         *addr_out = opts->addr;
         return QUADERNO_OK;
     }
     char derr[200] = { 0 };
     quaderno_discover_opts_t dopts;
-    memset(&dopts, 0, sizeof(dopts));
-    dopts.mode = opts ? opts->conn_mode : QUADERNO_CONN_AUTO;
-    dopts.serial_hint = opts ? opts->serial_hint : NULL;
-    dopts.timeout_ms = (opts && opts->timeout_ms > 0) ? opts->timeout_ms : 0;
-    int drc = quaderno_discover_ex(&dopts, addr_buf, addr_cap, derr, sizeof(derr));
-    if (drc != 0) {
-        quaderno_err_t code = (drc < 0) ? (quaderno_err_t)drc : QUADERNO_ERR_UNREACHABLE;
-        return q_err_set(err, code, 0, NULL, "%s", derr);
-    }
+    quaderno_discover_opts_init(&dopts);
+    dopts.mode = opts->conn_mode;
+    dopts.serial_hint = opts->serial_hint;
+    dopts.timeout_ms = opts->timeout_ms > 0 ? opts->timeout_ms : 0;
+    dopts.discovery = opts->discovery;
+    quaderno_err_t drc = quaderno_discover_ex(&dopts, addr_buf, addr_cap, derr, sizeof(derr));
+    if (drc != QUADERNO_OK)
+        return q_err_set(err, drc, 0, NULL, "%s", derr[0] ? derr : "device discovery failed");
     *addr_out = addr_buf;
     return QUADERNO_OK;
 }
@@ -546,13 +545,15 @@ static void fetch_pair_serial(quaderno_transport_t *transport, const char *addr,
 }
 
 static quaderno_err_t verify_paired_session(const char *addr, const char *dir,
+                                            quaderno_transport_t *owned_transport,
                                             int timeout_ms, quaderno_error_t *err) {
     quaderno_options_t vopts;
-    memset(&vopts, 0, sizeof(vopts));
+    quaderno_options_init(&vopts);
     vopts.addr = addr;
     vopts.conn_mode = QUADERNO_CONN_DIRECT;
     vopts.config_dir = dir;
-    vopts.timeout_ms = timeout_ms > 0 ? timeout_ms : 15000;
+    vopts.timeout_ms = timeout_ms > 0 ? timeout_ms : Q_USB_SWITCH_TIMEOUT_MS;
+    vopts.transport = owned_transport; /* ownership transfers into quaderno_connect */
     quaderno_t *verify = quaderno_connect(&vopts, err);
     if (!verify)
         return (err && err->code != QUADERNO_OK) ? err->code : QUADERNO_ERR_AUTH;
@@ -562,21 +563,39 @@ static quaderno_err_t verify_paired_session(const char *addr, const char *dir,
 
 /**
  * High-level pairing orchestrator:
- *   1. Resolve config_dir and guard against overwriting existing creds (unless force != 0).
- *   2. Discover device address if opts->addr is NULL, and opportunistically fetch serial.
- *   3. Run quaderno_register() over HTTP :8080.
- *   4. Persist credentials atomically (0700 dir, 0600 privatekey.dat, canonical DER cert).
- *   5. When using real networking (opts->transport == NULL), verify HTTPS :8443 login + pin.
- *   6. Cache validated Wi-Fi address into wifi_addr.dat.
+ *   1. Validate extensible quaderno_options_t and take ownership of transport & discovery.
+ *   2. Resolve config_dir and guard against overwriting existing creds (unless force != 0).
+ *   3. Discover device address if opts->addr is NULL, and opportunistically fetch serial.
+ *   4. Run quaderno_register() over HTTP :8080.
+ *   5. Persist credentials atomically (0700 dir, 0600 privatekey.dat, canonical DER cert).
+ *   6. ALWAYS verify HTTPS :8443 login + cert pinning through the same transport (LSP!).
+ *   7. Cache validated Wi-Fi address into wifi_addr.dat.
  */
-quaderno_err_t quaderno_pair(const quaderno_options_t *opts, quaderno_pin_cb pin_cb,
+quaderno_err_t quaderno_pair(const quaderno_options_t *raw_opts, quaderno_pin_cb pin_cb,
                              void *pin_ud, int force, quaderno_error_t *err) {
     q_err_clear(err);
+
+    quaderno_options_t opts;
+    if (q_read_extensible_opts(raw_opts, raw_opts ? raw_opts->struct_size : 0,
+                               &opts, sizeof(opts)) != QUADERNO_OK) {
+        return q_err_set(err, QUADERNO_ERR_INVALID_ARG, 0, NULL,
+                         "invalid quaderno_options_t struct_size");
+    }
+
+    quaderno_transport_t *transport = opts.transport;
+    quaderno_discovery_t *discovery = opts.discovery;
+
     char *def_dir = NULL;
-    const char *dir = (opts && opts->config_dir) ? opts->config_dir : (def_dir = quaderno_default_config_dir());
-    if (!dir) return q_err_set(err, QUADERNO_ERR_IO, 0, NULL, "cannot determine config directory");
+    const char *dir = opts.config_dir ? opts.config_dir : (def_dir = quaderno_default_config_dir());
+    if (!dir) {
+        if (transport) { transport->close(transport->ctx); transport->destroy(transport->ctx); }
+        if (discovery) discovery->destroy(discovery->ctx);
+        return q_err_set(err, QUADERNO_ERR_IO, 0, NULL, "cannot determine config directory");
+    }
 
     if (!force && q_creds_exists(dir)) {
+        if (transport) { transport->close(transport->ctx); transport->destroy(transport->ctx); }
+        if (discovery) discovery->destroy(discovery->ctx);
         free(def_dir);
         return q_err_set(err, QUADERNO_ERR_PAIRING, 0, NULL,
                          "already paired in %s (pass force=1 to replace)", dir);
@@ -584,10 +603,17 @@ quaderno_err_t quaderno_pair(const quaderno_options_t *opts, quaderno_pin_cb pin
 
     char addr_buf[256] = { 0 };
     const char *addr = NULL;
-    quaderno_err_t rc = resolve_pair_addr(opts, addr_buf, sizeof(addr_buf), &addr, err);
-    if (rc != QUADERNO_OK) { free(def_dir); return rc; }
+    quaderno_err_t rc = resolve_pair_addr(&opts, addr_buf, sizeof(addr_buf), &addr, err);
+    if (discovery) {
+        discovery->destroy(discovery->ctx);
+        discovery = NULL;
+    }
+    if (rc != QUADERNO_OK) {
+        if (transport) { transport->close(transport->ctx); transport->destroy(transport->ctx); }
+        free(def_dir);
+        return rc;
+    }
 
-    quaderno_transport_t *transport = opts ? opts->transport : NULL;
     char serial[64] = { 0 };
     fetch_pair_serial(transport, addr, serial, sizeof(serial));
 
@@ -598,11 +624,19 @@ quaderno_err_t quaderno_pair(const quaderno_options_t *opts, quaderno_pin_cb pin
                            &cid, &priv, &pub, &cert, &cert_len, err);
     if (rc == QUADERNO_OK)
         rc = q_creds_save(dir, cid, priv, pub, cert, cert_len, serial, err);
-    if (rc == QUADERNO_OK && !transport)
-        rc = verify_paired_session(addr, dir, opts ? opts->timeout_ms : 0, err);
+    if (rc == QUADERNO_OK) {
+        /* Transfer transport ownership to verify_paired_session() so even custom
+         * transports (proxies, loggers, mocks) undergo full HTTPS + cert-pin check. */
+        rc = verify_paired_session(addr, dir, transport, opts.timeout_ms, err);
+        transport = NULL;
+    }
     if (rc == QUADERNO_OK && quaderno_is_wifi_addr(addr))
         q_creds_save_wifi_addr(dir, addr);
 
+    if (transport) {
+        transport->close(transport->ctx);
+        transport->destroy(transport->ctx);
+    }
     free(cid); q_free_secret_str(priv); free(pub); free(cert); free(def_dir);
     return rc;
 }

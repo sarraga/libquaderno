@@ -1,18 +1,24 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * quaderno.h — Public C11 ABI for the Fujitsu QUADERNO (Sony DPT) Web API v2.1.
+ * quaderno.h — Public C11 ABI (v2.0) for the Fujitsu QUADERNO (Sony DPT) Web API v2.1.
  *
  * Protocol target: QUADERNO Web API v2.1 (firmware 2.2.09.11030FP).
  * Thread safety:   one quaderno_t handle per thread (or externally synchronized).
  *
- * Conventions across all API functions accepting `quaderno_t *dev`:
+ * Contracts across all API functions accepting `quaderno_t *dev`:
  *   - Passing a NULL required argument returns QUADERNO_ERR_INVALID_ARG.
+ *   - Fixed-buffer string getters return QUADERNO_ERR_BUFFER_TOO_SMALL instead of
+ *     silently truncating when the output does not fit (including NUL terminator).
+ *   - Authenticated endpoints require an authenticated handle (created via
+ *     quaderno_connect(), or after quaderno_authenticate(dev)); calling them on an
+ *     unauthenticated quaderno_new() handle fails immediately with QUADERNO_ERR_AUTH.
  *   - On any non-OK return (when dev != NULL), detailed error context (code,
- *     HTTP status, 5-digit firmware error_code, and message) is recorded and
+ *     HTTP status, 5-digit firmware device_code, and message) is recorded and
  *     retrievable via quaderno_last_error(dev).
  *   - Networked endpoints may return QUADERNO_ERR_UNREACHABLE, QUADERNO_ERR_CERT,
  *     QUADERNO_ERR_AUTH (401/403 after single automatic re-auth retry),
- *     QUADERNO_ERR_NOT_FOUND (404), QUADERNO_ERR_LOCKED (423),
+ *     QUADERNO_ERR_NOT_FOUND (404), QUADERNO_ERR_EXISTS (400/40007),
+ *     QUADERNO_ERR_WIFI_OFF (403/40304), QUADERNO_ERR_LOCKED (423),
  *     QUADERNO_ERR_STORAGE_FULL (507), QUADERNO_ERR_HTTP (other 4xx/5xx),
  *     QUADERNO_ERR_PROTOCOL (malformed/oversized response), or QUADERNO_ERR_NOMEM.
  *   - Heap-allocated outputs MUST be released with their matching *_free() helper
@@ -31,37 +37,17 @@
 extern "C" {
 #endif
 
-#define LIBQUADERNO_VERSION "1.0.2"
+#define LIBQUADERNO_VERSION       "2.0.0"
+#define LIBQUADERNO_VERSION_MAJOR 2
+#define LIBQUADERNO_VERSION_MINOR 0
+#define LIBQUADERNO_VERSION_PATCH 0
 
-/* --- Error codes --------------------------------------------------------------- */
-
-typedef enum quaderno_err {
-    QUADERNO_OK                   = 0,   /**< Operation succeeded. */
-    QUADERNO_ERR_INVALID_ARG      = -1,  /**< NULL required pointer, negative size, or CRLF in header. */
-    QUADERNO_ERR_NOMEM            = -2,  /**< Heap allocation failed. */
-    QUADERNO_ERR_IO               = -3,  /**< Local file/stream I/O error or callback abort. */
-    QUADERNO_ERR_UNREACHABLE      = -4,  /**< Device unreachable, link down, or TCP drop. */
-    QUADERNO_ERR_CERT             = -5,  /**< TLS certificate pin mismatch or corrupt devicecert.bin. */
-    QUADERNO_ERR_AUTH             = -6,  /**< Login rejected or HTTP 401/403 after re-auth attempt. */
-    QUADERNO_ERR_PAIRING          = -7,  /**< Pairing handshake error, cancellation, or already paired. */
-    QUADERNO_ERR_WRONG_PIN        = -8,  /**< HTTP 403 / device error_code 40301 during pairing. */
-    QUADERNO_ERR_HTTP             = -9,  /**< Other HTTP 4xx/5xx error or stalled upload. */
-    QUADERNO_ERR_NOT_FOUND        = -10, /**< HTTP 404 (entry, document, folder, or template absent). */
-    QUADERNO_ERR_LOCKED           = -11, /**< HTTP 423 (42300: document open in viewer). */
-    QUADERNO_ERR_STORAGE_FULL     = -12, /**< HTTP 507 (50700/50701: insufficient device storage). */
-    QUADERNO_ERR_PROTOCOL         = -13, /**< Malformed/oversized HTTP framing, JSON, or upload offset. */
-    QUADERNO_ERR_CRYPTO           = -14, /**< OpenSSL keygen, signing, DH, PBKDF2, or wrap error. */
-    QUADERNO_ERR_NOT_PAIRED       = -15, /**< Missing client_id or private_key_pem credentials. */
-    QUADERNO_ERR_SERIAL_MODE      = -16, /**< USB device stayed in or reverted to CDC-ACM serial mode. */
-    QUADERNO_ERR_DEVICE_NOT_FOUND = -17  /**< No matching QUADERNO found on USB or Wi-Fi. */
-} quaderno_err_t;
-
-typedef struct quaderno_error {
-    quaderno_err_t code;            /**< Machine-readable error category. */
-    int            http_status;     /**< HTTP status code, or 0 if not an HTTP error. */
-    char           device_code[16]; /**< 5-digit firmware error_code (e.g. "40007"), or "". */
-    char           message[256];    /**< Human-readable diagnostic message (NUL-terminated). */
-} quaderno_error_t;
+/** Tri-state boolean for zero-initializable C option structs. */
+typedef enum quaderno_tristate {
+    QUADERNO_TRISTATE_DEFAULT =  0, /**< Use device/library default. */
+    QUADERNO_TRISTATE_TRUE    =  1, /**< Explicitly enabled. */
+    QUADERNO_TRISTATE_FALSE   = -1  /**< Explicitly disabled. */
+} quaderno_tristate_t;
 
 /* --- Streaming & pairing callbacks --------------------------------------------- */
 
@@ -71,7 +57,8 @@ typedef struct quaderno_error {
  * @param data     Non-NULL chunk of downloaded bytes.
  * @param len      Byte length of data (> 0).
  * @param userdata Opaque caller context.
- * @return Number of bytes consumed; returning any value < len aborts the transfer.
+ * @return Number of bytes consumed; returning any value < len aborts the transfer
+ *         immediately without retrying and returns QUADERNO_ERR_IO.
  */
 typedef size_t (*quaderno_write_cb)(const void *data, size_t len, void *userdata);
 
@@ -171,7 +158,7 @@ typedef struct quaderno_view_pane {
 
 /** Active viewer state. Release with quaderno_viewing_free(). */
 typedef struct quaderno_viewing {
-    char                  orientation[32]; /**< "portlait" [sic, firmware spelling] or "landscape". */
+    char                  orientation[32]; /**< "portrait" (normalized from firmware "portlait") or "landscape". */
     char                  view_mode[32];   /**< "single" or "double". */
     quaderno_view_pane_t *views;
     size_t                count;
@@ -206,32 +193,41 @@ typedef struct quaderno_wifi_ap_list {
     size_t              count;
 } quaderno_wifi_ap_list_t;
 
-/** Wi-Fi profile registration parameters for quaderno_wifi_add(). */
+/** Wi-Fi profile registration parameters for quaderno_wifi_add(). Initialize with quaderno_wifi_config_init() or zero-init. */
 typedef struct quaderno_wifi_config {
-    const char *ssid;           /**< Required SSID. */
-    const char *security;       /**< Required: "nonsec", "psk", or "eap". */
-    const char *passwd;         /**< Optional passphrase/password. */
-    const char *dhcp;           /**< Optional: "true" (default) or "false". */
-    const char *static_address;
-    const char *network_mask;
-    const char *gateway;
-    const char *dns1;
-    const char *dns2;
-    const char *proxy;          /**< Optional: "true" or "false" (default). */
-    const char *proxy_host;
-    const char *proxy_port;
-    const char *eap;            /**< Optional: "peap" or "tls". */
-    const char *eap_phase2;     /**< Optional: "none", "pap", "mschap", "mschapv2", "gtc". */
-    const char *eap_id;
-    const char *eap_anid;
-    const char *eap_cacert;
-    const char *eap_cert;
+    size_t              struct_size; /**< sizeof(quaderno_wifi_config_t), or 0 for default. */
+    const char         *ssid;        /**< Required SSID. */
+    const char         *security;    /**< Required: "nonsec", "psk", or "eap". */
+    const char         *passwd;      /**< Optional passphrase/password. */
+    quaderno_tristate_t dhcp;        /**< DEFAULT (true), TRUE, or FALSE. */
+    const char         *static_address;
+    const char         *network_mask;
+    const char         *gateway;
+    const char         *dns1;
+    const char         *dns2;
+    quaderno_tristate_t proxy;       /**< DEFAULT (false), TRUE, or FALSE. */
+    const char         *proxy_host;
+    const char         *proxy_port;
+    const char         *eap;         /**< Optional: "peap" or "tls". */
+    const char         *eap_phase2;  /**< Optional: "none", "pap", "mschap", "mschapv2", "gtc". */
+    const char         *eap_id;
+    const char         *eap_anid;
+    const char         *eap_cacert;
+    const char         *eap_cert;
 } quaderno_wifi_config_t;
 
-/** Firmware update precheck flags returned by quaderno_firmware_precheck(). */
+/**
+ * Zero-initialize a quaderno_wifi_config_t and set struct_size = sizeof(*cfg).
+ * Safe when cfg == NULL.
+ *
+ * @param cfg [out] Wi-Fi config struct to initialize (may be NULL).
+ */
+QUADERNO_API void quaderno_wifi_config_init(quaderno_wifi_config_t *cfg);
+
+/** Firmware update precheck readiness flags returned by quaderno_firmware_precheck(). */
 typedef struct quaderno_firmware_precheck {
-    char battery[16];        /**< "ok" or "ng". */
-    char image_file[16];     /**< "ok" or "ng". */
+    int battery_ok;    /**< 1 if battery passed precheck ("ok"), 0 otherwise. */
+    int image_file_ok; /**< 1 if uploaded update image passed precheck ("ok"), 0 otherwise. */
 } quaderno_firmware_precheck_t;
 
 /** On-device notification dialog parameters for quaderno_indicate(). */
@@ -249,8 +245,9 @@ typedef struct quaderno_confirm_dialog {
     const char *negative_button_caption;
 } quaderno_confirm_dialog_t;
 
-/** Optional filters for quaderno_search(). Zero-initialize before setting fields. */
+/** Optional filters for quaderno_search(). Initialize with quaderno_search_opts_init() or zero-init. */
 typedef struct quaderno_search_opts {
+    size_t      struct_size;      /**< sizeof(quaderno_search_opts_t), or 0 for default. */
     const char *target;           /**< "document_meta" (default), "document_body", "annotation_pattern". */
     const char *entry_type;       /**< "all" (default), "documents", "notes". */
     const char *annotation_type;  /**< "all", "highlights", "handwritings" (for annotation_pattern). */
@@ -261,6 +258,14 @@ typedef struct quaderno_search_opts {
     int         use_v2;           /**< 0 = GET /documents, 1 = GET /documents2. */
 } quaderno_search_opts_t;
 
+/**
+ * Zero-initialize a quaderno_search_opts_t and set struct_size = sizeof(*opts).
+ * Safe when opts == NULL.
+ *
+ * @param opts [out] Search options struct to initialize (may be NULL).
+ */
+QUADERNO_API void quaderno_search_opts_init(quaderno_search_opts_t *opts);
+
 /* --- Session lifecycle ---------------------------------------------------------
  *
  *   quaderno_new(opts) ──> quaderno_authenticate(dev) ──> API calls... ──> quaderno_free(dev)
@@ -270,8 +275,18 @@ typedef struct quaderno_search_opts {
 
 typedef struct quaderno_session quaderno_t;
 
-/** Session initialization options. Zero-initialize before setting fields. */
+/**
+ * Session and pairing initialization options.
+ * Initialize with quaderno_options_init() or zero-init before setting fields.
+ *
+ * Ownership contract (uniform across quaderno_new, quaderno_connect, quaderno_pair):
+ *   - If `transport` is non-NULL, ownership ALWAYS transfers immediately to the library
+ *     and it is closed + destroyed even if the call fails.
+ *   - If `discovery` is non-NULL, ownership ALWAYS transfers immediately to the library
+ *     and it is destroyed even if the call fails.
+ */
 typedef struct quaderno_options {
+    size_t                struct_size;     /**< sizeof(quaderno_options_t), or 0 for default. */
     const char           *addr;            /**< Explicit host/IP, or NULL to run discovery. */
     quaderno_conn_mode_t  conn_mode;       /**< AUTO / USB / MDNS / DIRECT. */
     const char           *config_dir;      /**< NULL = OS default ($QUADERNO_CONFIG / ~/.config/quaderno). */
@@ -282,19 +297,31 @@ typedef struct quaderno_options {
     const char           *serial_hint;     /**< Optional serial for multi-device disambiguation. */
     int                   timeout_ms;      /**< Socket/discovery timeout in ms (<= 0 -> 60000 ms). */
     quaderno_transport_t *transport;       /**< Optional custom transport (ownership ALWAYS transferred). */
+    quaderno_discovery_t *discovery;       /**< Optional custom discovery backend (ownership ALWAYS transferred). */
 } quaderno_options_t;
+
+/**
+ * Zero-initialize a quaderno_options_t and set struct_size = sizeof(*opts).
+ * Safe when opts == NULL.
+ *
+ * @param opts [out] Options struct to initialize (may be NULL).
+ */
+QUADERNO_API void quaderno_options_init(quaderno_options_t *opts);
 
 /**
  * Create a session handle without performing authentication.
  *
  * Loads credentials from config_dir (unless overridden in opts) and resolves
- * the device address (running discovery if opts->addr is NULL).
+ * the device address (running discovery if opts->addr is NULL). Calling
+ * authenticated HTTPS endpoints before quaderno_authenticate() fails with
+ * QUADERNO_ERR_AUTH without making network requests.
  *
- * @param opts Optional configuration (NULL uses all defaults). If opts->transport is
- *             non-NULL, ownership transfers immediately and it is destroyed even on failure.
+ * @param opts Optional configuration (NULL uses all defaults). If opts->transport or
+ *             opts->discovery is non-NULL, ownership transfers immediately and they are
+ *             destroyed even if initialization fails.
  * @param err  [out] Optional error details populated on failure (may be NULL).
  * @return Newly allocated handle (caller frees via quaderno_free()), or NULL on error
- *         (QUADERNO_ERR_NOMEM, QUADERNO_ERR_CERT, or discovery error codes).
+ *         (QUADERNO_ERR_INVALID_ARG, QUADERNO_ERR_NOMEM, QUADERNO_ERR_CERT, or discovery errors).
  */
 QUADERNO_API quaderno_t *quaderno_new(const quaderno_options_t *opts, quaderno_error_t *err);
 
@@ -312,7 +339,9 @@ QUADERNO_API quaderno_t *quaderno_connect(const quaderno_options_t *opts, quader
 
 /**
  * Close the active connection, securely zeroize in-memory private key and session
- * cookie, destroy the transport, and free the handle. Safe when dev == NULL.
+ * cookie, destroy the owned transport, and free the handle. Safe when dev == NULL.
+ *
+ * @param dev Session handle to destroy (may be NULL).
  */
 QUADERNO_API void quaderno_free(quaderno_t *dev);
 
@@ -339,27 +368,27 @@ QUADERNO_API const char *quaderno_addr(const quaderno_t *dev);
  * and PUT /auth, storing the returned Credentials session cookie.
  *
  * @param dev Non-NULL session handle with client_id and private_key_pem loaded.
- * @return QUADERNO_OK, QUADERNO_ERR_NOT_PAIRED, QUADERNO_ERR_AUTH, QUADERNO_ERR_CERT,
- *         QUADERNO_ERR_CRYPTO, QUADERNO_ERR_PROTOCOL, or QUADERNO_ERR_UNREACHABLE.
+ * @return QUADERNO_OK, QUADERNO_ERR_INVALID_ARG, QUADERNO_ERR_NOT_PAIRED, QUADERNO_ERR_AUTH,
+ *         QUADERNO_ERR_CERT, QUADERNO_ERR_CRYPTO, QUADERNO_ERR_PROTOCOL, or QUADERNO_ERR_UNREACHABLE.
  */
 QUADERNO_API quaderno_err_t quaderno_authenticate(quaderno_t *dev);
 
 /**
- * Execute the 4-step Diffie-Hellman + PIN pairing protocol over HTTP port 8080.
+ * Execute the low-level 4-step Diffie-Hellman + PIN pairing protocol over HTTP port 8080.
  *
  * Generates a fresh 2048-bit RSA keypair and UUID4 client_id, performs mutual
  * PIN verification, registers the public key, and extracts the device's X.509 cert.
  *
- * @param addr               Non-NULL device host/IP.
- * @param pin_cb             Non-NULL callback that supplies the 8-digit on-screen PIN.
- * @param pin_ud             Opaque userdata passed to pin_cb.
- * @param transport          Optional custom transport (caller retains ownership); NULL uses OpenSSL.
- * @param client_id_out      [out] Required; receives heap-allocated UUID4 (free with quaderno_free_mem).
+ * @param addr                Non-NULL device host/IP.
+ * @param pin_cb              Non-NULL callback that supplies the 8-digit on-screen PIN.
+ * @param pin_ud              Opaque userdata passed to pin_cb.
+ * @param transport           Optional custom transport (caller retains ownership); NULL uses OpenSSL.
+ * @param client_id_out       [out] Required; receives heap-allocated UUID4 (free with quaderno_free_mem).
  * @param private_key_pem_out [out] Required; receives heap-allocated PEM private key.
- * @param public_key_pem_out [out] Optional; receives heap-allocated PEM public key (may be NULL).
- * @param cert_der_out       [out] Optional; receives heap-allocated canonical X.509 DER cert (may be NULL).
- * @param cert_der_len_out   [out] Optional; receives byte length of *cert_der_out (may be NULL).
- * @param err                [out] Optional error details populated on failure (may be NULL).
+ * @param public_key_pem_out  [out] Optional; receives heap-allocated PEM public key (may be NULL).
+ * @param cert_der_out        [out] Optional; receives heap-allocated canonical X.509 DER cert (may be NULL).
+ * @param cert_der_len_out    [out] Optional; receives byte length of *cert_der_out (may be NULL).
+ * @param err                 [out] Optional error details populated on failure (may be NULL).
  * @return QUADERNO_OK, QUADERNO_ERR_INVALID_ARG, QUADERNO_ERR_WRONG_PIN, QUADERNO_ERR_PAIRING,
  *         QUADERNO_ERR_CRYPTO, QUADERNO_ERR_PROTOCOL, QUADERNO_ERR_UNREACHABLE, or QUADERNO_ERR_NOMEM.
  */
@@ -373,23 +402,26 @@ QUADERNO_API quaderno_err_t quaderno_register(const char *addr, quaderno_pin_cb 
 /**
  * High-level pairing orchestrator: discovers the device (if opts->addr == NULL),
  * runs quaderno_register(), persists credentials (0700 dir / 0600 private key),
- * and verifies HTTPS authentication with the saved credentials & pinned cert.
+ * and ALWAYS verifies HTTPS :8443 authentication + TLS cert pinning through the
+ * same transport before returning success.
  *
- * @param opts   Optional configuration (config_dir, addr, conn_mode, serial_hint, transport).
- *               Caller retains ownership of opts->transport if supplied.
+ * @param opts   Optional configuration (config_dir, addr, conn_mode, serial_hint, transport, discovery).
+ *               Ownership of opts->transport and opts->discovery transfers immediately to the library
+ *               (destroyed on both success and failure), uniformly with quaderno_new()/quaderno_connect().
  * @param pin_cb Non-NULL PIN provider callback.
  * @param pin_ud Opaque userdata passed to pin_cb.
  * @param force  If 0 and credentials already exist in config_dir, fails with QUADERNO_ERR_PAIRING.
  * @param err    [out] Optional error details populated on failure (may be NULL).
- * @return QUADERNO_OK or error code from discovery, registration, credential save, or auth check.
+ * @return QUADERNO_OK or error code from discovery, registration, credential save, or HTTPS auth check.
  */
 QUADERNO_API quaderno_err_t quaderno_pair(const quaderno_options_t *opts, quaderno_pin_cb pin_cb,
                                           void *pin_ud, int force, quaderno_error_t *err);
 
 /**
  * Query pre-auth hardware metadata via GET :8080/register/information.
+ * Routes through dev's transport (closing any open HTTPS keep-alive socket first).
  *
- * @param dev Non-NULL session handle.
+ * @param dev Non-NULL session handle (does not need to be authenticated).
  * @param out [out] Non-NULL struct receiving model_name, serial_number, sku_code, device_color.
  * @return QUADERNO_OK, QUADERNO_ERR_INVALID_ARG, QUADERNO_ERR_UNREACHABLE, or QUADERNO_ERR_PROTOCOL.
  */
@@ -397,25 +429,33 @@ QUADERNO_API quaderno_err_t quaderno_device_info(quaderno_t *dev, quaderno_devic
 
 /**
  * Query pre-auth device serial via GET :8080/register/serial_number.
+ * Routes through dev's transport (closing any open HTTPS keep-alive socket first).
  *
- * @param dev     Non-NULL session handle.
+ * @param dev     Non-NULL session handle (does not need to be authenticated).
  * @param out     [out] Non-NULL destination buffer for the NUL-terminated serial string.
  * @param out_cap Capacity of out in bytes (> 0).
- * @return QUADERNO_OK, QUADERNO_ERR_INVALID_ARG, QUADERNO_ERR_UNREACHABLE, or QUADERNO_ERR_PROTOCOL.
+ * @return QUADERNO_OK, QUADERNO_ERR_INVALID_ARG, QUADERNO_ERR_BUFFER_TOO_SMALL,
+ *         QUADERNO_ERR_UNREACHABLE, or QUADERNO_ERR_PROTOCOL.
  */
 QUADERNO_API quaderno_err_t quaderno_serial_number(quaderno_t *dev, char *out, size_t out_cap);
 
 /* --- Version & keep-alive ------------------------------------------------------ */
 
-/** Keep-alive / connectivity check via GET /ping (expects HTTP 204). */
+/**
+ * Keep-alive / connectivity check via GET /ping (expects HTTP 204).
+ *
+ * @param dev Non-NULL authenticated session handle.
+ * @return QUADERNO_OK or auth/transport/HTTP error.
+ */
 QUADERNO_API quaderno_err_t quaderno_ping(quaderno_t *dev);
 
 /**
  * Fetch the Web API version string via GET /api_version (e.g. "2.1").
  *
- * @param dev     Non-NULL session handle.
+ * @param dev     Non-NULL authenticated session handle.
  * @param out     [out] Non-NULL buffer for the NUL-terminated version string.
  * @param out_cap Capacity of out in bytes (> 0).
+ * @return QUADERNO_OK, QUADERNO_ERR_INVALID_ARG, QUADERNO_ERR_BUFFER_TOO_SMALL, or network/protocol error.
  */
 QUADERNO_API quaderno_err_t quaderno_api_version(quaderno_t *dev, char *out, size_t out_cap);
 
@@ -424,8 +464,8 @@ QUADERNO_API quaderno_err_t quaderno_api_version(quaderno_t *dev, char *out, siz
 /**
  * Resolve a remote path (e.g. "Notes/a.pdf" or "Document/Notes/a.pdf") to its entry.
  *
- * @param dev    Non-NULL session handle.
- * @param path   Non-NULL remote path ("Document/" prefix is added automatically if omitted).
+ * @param dev    Non-NULL authenticated session handle.
+ * @param path   Non-NULL remote path (normalized via quaderno_norm_remote_path()).
  * @param use_v2 0 = /resolve/entry/..., 1 = /resolve/entry/path/... (includes ext_id).
  * @param out    [out] Non-NULL entry struct; caller frees via quaderno_entry_free(out).
  * @return QUADERNO_OK, QUADERNO_ERR_NOT_FOUND (404), or protocol/network error.
@@ -436,9 +476,10 @@ QUADERNO_API quaderno_err_t quaderno_resolve(quaderno_t *dev, const char *path, 
 /**
  * Resolve an entry by its external integration ID via GET /resolve/entry/ext_id/{ext_id}.
  *
- * @param dev    Non-NULL session handle.
+ * @param dev    Non-NULL authenticated session handle.
  * @param ext_id Non-NULL external ID string.
  * @param out    [out] Non-NULL entry struct; caller frees via quaderno_entry_free(out).
+ * @return QUADERNO_OK, QUADERNO_ERR_NOT_FOUND (404), or protocol/network error.
  */
 QUADERNO_API quaderno_err_t quaderno_resolve_ext_id(quaderno_t *dev, const char *ext_id,
                                                     quaderno_entry_t *out);
@@ -446,10 +487,11 @@ QUADERNO_API quaderno_err_t quaderno_resolve_ext_id(quaderno_t *dev, const char 
 /**
  * Fetch document metadata via GET /documents/{doc_id} or /documents2/{doc_id}.
  *
- * @param dev    Non-NULL session handle.
+ * @param dev    Non-NULL authenticated session handle.
  * @param doc_id Non-NULL document ID.
  * @param use_v2 0 = v1 endpoint, 1 = v2 endpoint.
  * @param out    [out] Non-NULL entry struct; caller frees via quaderno_entry_free(out).
+ * @return QUADERNO_OK, QUADERNO_ERR_NOT_FOUND (404), or protocol/network error.
  */
 QUADERNO_API quaderno_err_t quaderno_get_document(quaderno_t *dev, const char *doc_id, int use_v2,
                                                   quaderno_entry_t *out);
@@ -457,23 +499,25 @@ QUADERNO_API quaderno_err_t quaderno_get_document(quaderno_t *dev, const char *d
 /**
  * Fetch folder metadata via GET /folders/{folder_id} or /folders2/{folder_id}.
  *
- * @param dev       Non-NULL session handle.
+ * @param dev       Non-NULL authenticated session handle.
  * @param folder_id Non-NULL folder ID (or "root").
  * @param use_v2    0 = v1 endpoint, 1 = v2 endpoint.
  * @param out       [out] Non-NULL entry struct; caller frees via quaderno_entry_free(out).
+ * @return QUADERNO_OK, QUADERNO_ERR_NOT_FOUND (404), or protocol/network error.
  */
 QUADERNO_API quaderno_err_t quaderno_get_folder(quaderno_t *dev, const char *folder_id, int use_v2,
                                                 quaderno_entry_t *out);
 
 /**
- * List all entries inside a folder, automatically paginating and deduplicating by entry_id.
+ * List all entries inside a folder, automatically paginating and deduplicating by entry_id in O(N).
  *
- * @param dev        Non-NULL session handle.
+ * @param dev        Non-NULL authenticated session handle.
  * @param folder_id  Non-NULL folder ID (use "root" for the Document root).
  * @param use_v2     0 = /entries, 1 = /entries2.
  * @param order_type Optional sort order (e.g. "entry_name_asc"), or NULL.
  * @param fields     Optional comma-separated field projection, or NULL.
  * @param out        [out] Non-NULL list; caller frees via quaderno_entry_list_free(out).
+ * @return QUADERNO_OK, QUADERNO_ERR_NOT_FOUND (404), or protocol/network error.
  */
 QUADERNO_API quaderno_err_t quaderno_list_folder(quaderno_t *dev, const char *folder_id, int use_v2,
                                                  const char *order_type, const char *fields,
@@ -482,10 +526,12 @@ QUADERNO_API quaderno_err_t quaderno_list_folder(quaderno_t *dev, const char *fo
 /**
  * Search documents across metadata, full text, or annotation marks with automatic pagination.
  *
- * @param dev     Non-NULL session handle.
+ * @param dev     Non-NULL authenticated session handle.
  * @param keyword Non-NULL search keyword.
- * @param opts    Optional search filters (NULL uses document_meta / all / unlimited / v1).
+ * @param opts    Optional search filters (initialize with quaderno_search_opts_init() or zero-init;
+ *                NULL uses document_meta / all / unlimited / v1).
  * @param out     [out] Non-NULL list; caller frees via quaderno_entry_list_free(out).
+ * @return QUADERNO_OK, QUADERNO_ERR_INVALID_ARG, or protocol/network error.
  */
 QUADERNO_API quaderno_err_t quaderno_search(quaderno_t *dev, const char *keyword,
                                             const quaderno_search_opts_t *opts,
@@ -495,14 +541,17 @@ QUADERNO_API quaderno_err_t quaderno_search(quaderno_t *dev, const char *keyword
 
 /**
  * Stream a document PDF from GET /documents/{doc_id}/file into a caller callback.
+ * Never retries once any body byte has been delivered to cb or if cb aborts.
  *
- * @param dev         Non-NULL session handle.
+ * @param dev         Non-NULL authenticated session handle.
  * @param doc_id      Non-NULL document ID.
  * @param range_start Inclusive start byte offset for HTTP Range, or -1 to download full file.
  * @param range_end   Inclusive end byte offset for HTTP Range, or -1 for open-ended/full.
  * @param cb          Non-NULL write sink callback.
  * @param userdata    Opaque context passed to cb.
  * @param bytes_out   [out] Optional total bytes delivered to cb (may be NULL).
+ * @return QUADERNO_OK, QUADERNO_ERR_IO (cb aborted), QUADERNO_ERR_UNREACHABLE (mid-stream drop),
+ *         QUADERNO_ERR_NOT_FOUND (404), or protocol/HTTP error.
  */
 QUADERNO_API quaderno_err_t quaderno_download(quaderno_t *dev, const char *doc_id,
                                               int64_t range_start, int64_t range_end,
@@ -513,7 +562,7 @@ QUADERNO_API quaderno_err_t quaderno_download(quaderno_t *dev, const char *doc_i
  * Create a new document and upload its PDF bytes from a streaming callback in 8 MiB chunks.
  * Automatically deletes the created placeholder document if the upload fails.
  *
- * @param dev              Non-NULL session handle.
+ * @param dev              Non-NULL authenticated session handle.
  * @param parent_folder_id Non-NULL parent folder ID (e.g. "root").
  * @param file_name        Non-NULL remote filename (must end with ".pdf").
  * @param ext_id           Optional external ID (uses POST /documents2 when non-NULL).
@@ -522,7 +571,8 @@ QUADERNO_API quaderno_err_t quaderno_download(quaderno_t *dev, const char *doc_i
  * @param userdata         Opaque context passed to cb.
  * @param doc_id_out       [out] Optional buffer receiving the new document_id (may be NULL).
  * @param doc_id_cap       Capacity of doc_id_out in bytes.
- * @return QUADERNO_OK, QUADERNO_ERR_INVALID_ARG, QUADERNO_ERR_STORAGE_FULL (507),
+ * @return QUADERNO_OK, QUADERNO_ERR_INVALID_ARG, QUADERNO_ERR_EXISTS (40007),
+ *         QUADERNO_ERR_STORAGE_FULL (507), QUADERNO_ERR_BUFFER_TOO_SMALL,
  *         QUADERNO_ERR_PROTOCOL (e.g. partial-chunk rewind on non-seekable stream), or I/O/HTTP error.
  */
 QUADERNO_API quaderno_err_t quaderno_upload_stream(quaderno_t *dev, const char *parent_folder_id,
@@ -535,14 +585,15 @@ QUADERNO_API quaderno_err_t quaderno_upload_stream(quaderno_t *dev, const char *
  * Create a new document and upload a local regular file in 8 MiB chunks (with automatic
  * file-offset rewind if the device acknowledges a partial chunk).
  *
- * @param dev              Non-NULL session handle.
+ * @param dev              Non-NULL authenticated session handle.
  * @param parent_folder_id Non-NULL parent folder ID (e.g. "root").
  * @param file_name        Non-NULL remote filename.
  * @param ext_id           Optional external ID (uses POST /documents2 when non-NULL).
  * @param local_path       Non-NULL path to a readable local regular file.
  * @param doc_id_out       [out] Optional buffer receiving the new document_id (may be NULL).
  * @param doc_id_cap       Capacity of doc_id_out in bytes.
- * @return QUADERNO_OK, QUADERNO_ERR_IO (cannot open/non-regular file), or upload/HTTP error.
+ * @return QUADERNO_OK, QUADERNO_ERR_IO (cannot open/non-regular file), QUADERNO_ERR_EXISTS (40007),
+ *         QUADERNO_ERR_STORAGE_FULL (507), QUADERNO_ERR_BUFFER_TOO_SMALL, or upload/HTTP error.
  */
 QUADERNO_API quaderno_err_t quaderno_upload_file(quaderno_t *dev, const char *parent_folder_id,
                                                  const char *file_name, const char *ext_id,
@@ -552,7 +603,7 @@ QUADERNO_API quaderno_err_t quaderno_upload_file(quaderno_t *dev, const char *pa
 /**
  * Overwrite an existing document's PDF contents from a local regular file.
  *
- * @param dev             Non-NULL session handle.
+ * @param dev             Non-NULL authenticated session handle.
  * @param doc_id          Non-NULL target document ID.
  * @param local_path      Non-NULL path to a readable local regular file.
  * @param target_revision Optional optimistic-concurrency revision guard, or NULL.
@@ -569,11 +620,12 @@ QUADERNO_API quaderno_err_t quaderno_replace_file(quaderno_t *dev, const char *d
 /**
  * Rename, move, and/or update ext_id on an existing document.
  *
- * @param dev              Non-NULL session handle.
+ * @param dev              Non-NULL authenticated session handle.
  * @param doc_id           Non-NULL document ID.
  * @param file_name        Optional new filename, or NULL to leave unchanged.
  * @param parent_folder_id Optional destination folder ID, or NULL to leave unchanged.
  * @param ext_id           Optional new external ID (uses PUT /documents2 when non-NULL).
+ * @return QUADERNO_OK, QUADERNO_ERR_EXISTS (40007), QUADERNO_ERR_LOCKED (423), or HTTP error.
  */
 QUADERNO_API quaderno_err_t quaderno_update_document(quaderno_t *dev, const char *doc_id,
                                                      const char *file_name,
@@ -583,12 +635,14 @@ QUADERNO_API quaderno_err_t quaderno_update_document(quaderno_t *dev, const char
 /**
  * Copy a document to a destination folder and filename via POST /documents/{doc_id}/copy.
  *
- * @param dev              Non-NULL session handle.
+ * @param dev              Non-NULL authenticated session handle.
  * @param doc_id           Non-NULL source document ID.
  * @param parent_folder_id Non-NULL destination folder ID.
  * @param file_name        Non-NULL destination filename.
  * @param new_doc_id_out   [out] Optional buffer receiving the copied document_id (may be NULL).
  * @param new_doc_id_cap   Capacity of new_doc_id_out in bytes.
+ * @return QUADERNO_OK, QUADERNO_ERR_EXISTS (40007), QUADERNO_ERR_STORAGE_FULL (507),
+ *         QUADERNO_ERR_BUFFER_TOO_SMALL, or HTTP error.
  */
 QUADERNO_API quaderno_err_t quaderno_copy_document(quaderno_t *dev, const char *doc_id,
                                                    const char *parent_folder_id,
@@ -598,7 +652,7 @@ QUADERNO_API quaderno_err_t quaderno_copy_document(quaderno_t *dev, const char *
 /**
  * Delete a document via DELETE /documents/{doc_id}.
  *
- * @param dev             Non-NULL session handle.
+ * @param dev             Non-NULL authenticated session handle.
  * @param doc_id          Non-NULL document ID.
  * @param target_revision Optional optimistic-concurrency revision guard, or NULL.
  * @return QUADERNO_OK, QUADERNO_ERR_NOT_FOUND (404), QUADERNO_ERR_LOCKED (423), or HTTP error.
@@ -609,12 +663,13 @@ QUADERNO_API quaderno_err_t quaderno_delete_document(quaderno_t *dev, const char
 /**
  * Create a folder via POST /folders (or /folders2 when ext_id != NULL).
  *
- * @param dev              Non-NULL session handle.
+ * @param dev              Non-NULL authenticated session handle.
  * @param parent_folder_id Non-NULL parent folder ID (e.g. "root").
  * @param folder_name      Non-NULL new folder name.
  * @param ext_id           Optional external ID, or NULL.
  * @param folder_id_out    [out] Optional buffer receiving the new folder_id (may be NULL).
  * @param folder_id_cap    Capacity of folder_id_out in bytes.
+ * @return QUADERNO_OK, QUADERNO_ERR_EXISTS (40007), QUADERNO_ERR_BUFFER_TOO_SMALL, or HTTP error.
  */
 QUADERNO_API quaderno_err_t quaderno_create_folder(quaderno_t *dev, const char *parent_folder_id,
                                                    const char *folder_name, const char *ext_id,
@@ -623,11 +678,12 @@ QUADERNO_API quaderno_err_t quaderno_create_folder(quaderno_t *dev, const char *
 /**
  * Rename, move, and/or update ext_id on a folder.
  *
- * @param dev              Non-NULL session handle.
+ * @param dev              Non-NULL authenticated session handle.
  * @param folder_id        Non-NULL folder ID.
  * @param folder_name      Optional new folder name, or NULL.
  * @param parent_folder_id Optional destination parent folder ID, or NULL.
  * @param ext_id           Optional external ID (uses PUT /folders2 when non-NULL).
+ * @return QUADERNO_OK, QUADERNO_ERR_EXISTS (40007), or HTTP error.
  */
 QUADERNO_API quaderno_err_t quaderno_update_folder(quaderno_t *dev, const char *folder_id,
                                                    const char *folder_name,
@@ -637,9 +693,10 @@ QUADERNO_API quaderno_err_t quaderno_update_folder(quaderno_t *dev, const char *
 /**
  * Delete a folder via DELETE /folders/{folder_id}.
  *
- * @param dev       Non-NULL session handle.
+ * @param dev       Non-NULL authenticated session handle.
  * @param folder_id Non-NULL folder ID.
  * @param force     Non-zero to send force_delete_flag="true" (recursive delete).
+ * @return QUADERNO_OK, QUADERNO_ERR_NOT_FOUND (404), QUADERNO_ERR_LOCKED (423), or HTTP error.
  */
 QUADERNO_API quaderno_err_t quaderno_delete_folder(quaderno_t *dev, const char *folder_id,
                                                    int force);
@@ -647,12 +704,14 @@ QUADERNO_API quaderno_err_t quaderno_delete_folder(quaderno_t *dev, const char *
 /**
  * Stream the SVG/annotation overlay for a 1-based page via GET /documents/{doc_id}/annotations/{page}.
  *
- * @param dev       Non-NULL session handle.
+ * @param dev       Non-NULL authenticated session handle.
  * @param doc_id    Non-NULL document ID.
  * @param page      1-based page number (must be > 0).
  * @param cb        Non-NULL write sink callback.
  * @param userdata  Opaque context passed to cb.
  * @param bytes_out [out] Optional total bytes delivered to cb (may be NULL).
+ * @return QUADERNO_OK, QUADERNO_ERR_INVALID_ARG, QUADERNO_ERR_IO (cb aborted),
+ *         QUADERNO_ERR_NOT_FOUND (404), or transport/HTTP error.
  */
 QUADERNO_API quaderno_err_t quaderno_download_annotation(quaderno_t *dev, const char *doc_id,
                                                          int page, quaderno_write_cb cb,
@@ -661,18 +720,30 @@ QUADERNO_API quaderno_err_t quaderno_download_annotation(quaderno_t *dev, const 
 /**
  * Fetch custom JSON attributes for a document.
  *
- * @param dev      Non-NULL session handle.
+ * @param dev      Non-NULL authenticated session handle.
  * @param doc_id   Non-NULL document ID.
  * @param json_out [out] Optional; receives heap-allocated JSON string (free via quaderno_free_mem).
+ * @return QUADERNO_OK, QUADERNO_ERR_NOT_FOUND (404), or HTTP/network error.
  */
 QUADERNO_API quaderno_err_t quaderno_get_attribute_json(quaderno_t *dev, const char *doc_id,
                                                         char **json_out);
 
-/** Replace custom JSON attributes on a document via PUT /documents/{doc_id}/attribute. */
+/**
+ * Replace custom JSON attributes on a document via PUT /documents/{doc_id}/attribute.
+ *
+ * @param dev    Non-NULL authenticated session handle.
+ * @param doc_id Non-NULL document ID.
+ * @param json   Non-NULL JSON object string.
+ */
 QUADERNO_API quaderno_err_t quaderno_set_attribute_json(quaderno_t *dev, const char *doc_id,
                                                         const char *json);
 
-/** Delete custom attributes on a document via DELETE /documents/{doc_id}/attribute. */
+/**
+ * Delete custom attributes on a document via DELETE /documents/{doc_id}/attribute.
+ *
+ * @param dev    Non-NULL authenticated session handle.
+ * @param doc_id Non-NULL document ID.
+ */
 QUADERNO_API quaderno_err_t quaderno_delete_attribute(quaderno_t *dev, const char *doc_id);
 
 /* --- Viewer & note templates --------------------------------------------------- */
@@ -680,7 +751,7 @@ QUADERNO_API quaderno_err_t quaderno_delete_attribute(quaderno_t *dev, const cha
 /**
  * Open a document on the QUADERNO screen.
  *
- * @param dev    Non-NULL session handle.
+ * @param dev    Non-NULL authenticated session handle.
  * @param doc_id Non-NULL document ID.
  * @param page   1-based target page (uses /viewer/controls/open2), or <= 0 to reopen last page.
  */
@@ -689,7 +760,7 @@ QUADERNO_API quaderno_err_t quaderno_open(quaderno_t *dev, const char *doc_id, i
 /**
  * Prompt the user on-screen with a confirmation dialog before opening a document.
  *
- * @param dev    Non-NULL session handle.
+ * @param dev    Non-NULL authenticated session handle.
  * @param doc_id Non-NULL document ID.
  * @param page   1-based target page, or <= 0 for last page.
  * @param dialog Non-NULL confirmation dialog captions.
@@ -700,7 +771,7 @@ QUADERNO_API quaderno_err_t quaderno_open_confirm(quaderno_t *dev, const char *d
 /**
  * Switch the device viewer to the documents list/grid view.
  *
- * @param dev        Non-NULL session handle.
+ * @param dev        Non-NULL authenticated session handle.
  * @param view_type  "list" or "grid" (NULL defaults to "list").
  * @param order_type Sort order (NULL defaults to "reading_date_desc").
  */
@@ -710,7 +781,7 @@ QUADERNO_API quaderno_err_t quaderno_show_documents_view(quaderno_t *dev, const 
 /**
  * Switch the device viewer to a specific folder view.
  *
- * @param dev        Non-NULL session handle.
+ * @param dev        Non-NULL authenticated session handle.
  * @param folder_id  Non-NULL folder ID.
  * @param view_type  "list" or "grid" (NULL defaults to "list").
  * @param order_type Sort order (NULL defaults to "entry_name_asc").
@@ -720,9 +791,9 @@ QUADERNO_API quaderno_err_t quaderno_show_folder_view(quaderno_t *dev, const cha
                                                       const char *order_type);
 
 /**
- * Query currently displayed viewer panes.
+ * Query currently displayed viewer panes (normalizes firmware "portlait" to "portrait").
  *
- * @param dev Non-NULL session handle.
+ * @param dev Non-NULL authenticated session handle.
  * @param out [out] Non-NULL viewing state; caller frees via quaderno_viewing_free(out).
  */
 QUADERNO_API quaderno_err_t quaderno_current_viewing(quaderno_t *dev, quaderno_viewing_t *out);
@@ -730,7 +801,7 @@ QUADERNO_API quaderno_err_t quaderno_current_viewing(quaderno_t *dev, quaderno_v
 /**
  * Fetch available annotation preset mark patterns (e.g. "star", "asterisk").
  *
- * @param dev       Non-NULL session handle.
+ * @param dev       Non-NULL authenticated session handle.
  * @param marks_out [out] Non-NULL; receives heap-allocated string array
  *                        (free via quaderno_string_list_free(*marks_out, *count_out)).
  * @param count_out [out] Non-NULL; receives number of strings in *marks_out.
@@ -741,7 +812,7 @@ QUADERNO_API quaderno_err_t quaderno_preset_marks(quaderno_t *dev, char ***marks
 /**
  * List installed note templates.
  *
- * @param dev Non-NULL session handle.
+ * @param dev Non-NULL authenticated session handle.
  * @param out [out] Non-NULL list; caller frees via quaderno_template_list_free(out).
  */
 QUADERNO_API quaderno_err_t quaderno_list_templates(quaderno_t *dev,
@@ -750,7 +821,7 @@ QUADERNO_API quaderno_err_t quaderno_list_templates(quaderno_t *dev,
 /**
  * Fetch metadata for a single note template.
  *
- * @param dev         Non-NULL session handle.
+ * @param dev         Non-NULL authenticated session handle.
  * @param template_id Non-NULL template ID.
  * @param out         [out] Non-NULL struct; caller frees via quaderno_template_free(out).
  */
@@ -760,58 +831,98 @@ QUADERNO_API quaderno_err_t quaderno_get_template(quaderno_t *dev, const char *t
 /**
  * Register and upload a new note template PDF. Cleans up the placeholder if upload fails.
  *
- * @param dev             Non-NULL session handle.
+ * @param dev             Non-NULL authenticated session handle.
  * @param template_name   Non-NULL display name for the template.
  * @param local_pdf_path  Non-NULL path to a readable local PDF file.
  * @param template_id_out [out] Optional buffer receiving the new note_template_id (may be NULL).
  * @param template_id_cap Capacity of template_id_out in bytes.
+ * @return QUADERNO_OK, QUADERNO_ERR_BUFFER_TOO_SMALL, QUADERNO_ERR_IO, or HTTP/network error.
  */
 QUADERNO_API quaderno_err_t quaderno_upload_template(quaderno_t *dev, const char *template_name,
                                                      const char *local_pdf_path,
                                                      char *template_id_out, size_t template_id_cap);
 
-/** Rename an existing user-modifiable note template. */
+/**
+ * Rename an existing user-modifiable note template.
+ *
+ * @param dev         Non-NULL authenticated session handle.
+ * @param template_id Non-NULL template ID.
+ * @param new_name    Non-NULL replacement template name.
+ */
 QUADERNO_API quaderno_err_t quaderno_rename_template(quaderno_t *dev, const char *template_id,
                                                      const char *new_name);
 
-/** Delete a user-modifiable note template. */
+/**
+ * Delete a user-modifiable note template.
+ *
+ * @param dev         Non-NULL authenticated session handle.
+ * @param template_id Non-NULL template ID.
+ */
 QUADERNO_API quaderno_err_t quaderno_delete_template(quaderno_t *dev, const char *template_id);
 
 /* --- System status, settings, Wi-Fi, pen buttons & certs ----------------------- */
 
-/** Query battery level, charging state, and pen battery status. */
+/**
+ * Query battery level, charging state, and pen battery status.
+ *
+ * @param dev Non-NULL authenticated session handle.
+ * @param out [out] Non-NULL battery telemetry struct.
+ */
 QUADERNO_API quaderno_err_t quaderno_battery(quaderno_t *dev, quaderno_battery_t *out);
 
-/** Query device storage capacity and available bytes. */
+/**
+ * Query device storage capacity and available bytes.
+ *
+ * @param dev Non-NULL authenticated session handle.
+ * @param out [out] Non-NULL storage struct.
+ */
 QUADERNO_API quaderno_err_t quaderno_storage(quaderno_t *dev, quaderno_storage_t *out);
 
 /**
  * Query firmware version and model name.
  *
- * @param dev       Non-NULL session handle.
+ * @param dev       Non-NULL authenticated session handle.
  * @param ver_out   [out] Optional buffer for firmware version string (may be NULL).
  * @param ver_cap   Capacity of ver_out in bytes.
  * @param model_out [out] Optional buffer for model name string (may be NULL).
  * @param model_cap Capacity of model_out in bytes.
+ * @return QUADERNO_OK, QUADERNO_ERR_BUFFER_TOO_SMALL, or network/protocol error.
  */
 QUADERNO_API quaderno_err_t quaderno_firmware_version(quaderno_t *dev, char *ver_out,
                                                       size_t ver_cap, char *model_out,
                                                       size_t model_cap);
 
-/** Query the device Wi-Fi MAC address into out (out_cap > 0). */
+/**
+ * Query the device Wi-Fi MAC address into out (out_cap > 0).
+ *
+ * @param dev     Non-NULL authenticated session handle.
+ * @param out     [out] Non-NULL destination buffer.
+ * @param out_cap Capacity of out in bytes (> 0).
+ * @return QUADERNO_OK, QUADERNO_ERR_BUFFER_TOO_SMALL, or network/protocol error.
+ */
 QUADERNO_API quaderno_err_t quaderno_mac_address(quaderno_t *dev, char *out, size_t out_cap);
 
-/** Fetch raw JSON from GET /system/status/document_process (free *json_out via quaderno_free_mem). */
+/**
+ * Fetch raw JSON from GET /system/status/document_process.
+ *
+ * @param dev      Non-NULL authenticated session handle.
+ * @param json_out [out] Optional; receives heap-allocated JSON (free via quaderno_free_mem).
+ */
 QUADERNO_API quaderno_err_t quaderno_document_process_json(quaderno_t *dev, char **json_out);
 
-/** Abort an in-progress document job (content_id may be NULL to abort any active job). */
+/**
+ * Abort an in-progress document job.
+ *
+ * @param dev        Non-NULL authenticated session handle.
+ * @param content_id Optional content ID (NULL aborts any active job).
+ */
 QUADERNO_API quaderno_err_t quaderno_abort_document_process(quaderno_t *dev,
                                                             const char *content_id);
 
 /**
  * Fetch all device settings as raw JSON.
  *
- * @param dev      Non-NULL session handle.
+ * @param dev      Non-NULL authenticated session handle.
  * @param version  1 = /system/configs, 2 = /system/configs2, anything else = /system/configs3.
  * @param json_out [out] Optional; receives heap-allocated JSON (free via quaderno_free_mem).
  */
@@ -822,46 +933,81 @@ QUADERNO_API quaderno_err_t quaderno_get_configs_json(quaderno_t *dev, int versi
  * Fetch a single config value by key (automatically maps wire keys for "use_mode" and
  * "annotations_permission").
  *
- * @param dev     Non-NULL session handle.
+ * @param dev     Non-NULL authenticated session handle.
  * @param key     Non-NULL config key (e.g. "owner", "use_mode", "sleep_time").
  * @param out     [out] Non-NULL destination buffer.
  * @param out_cap Capacity of out in bytes (> 0).
+ * @return QUADERNO_OK, QUADERNO_ERR_BUFFER_TOO_SMALL, or network/protocol error.
  */
 QUADERNO_API quaderno_err_t quaderno_get_config(quaderno_t *dev, const char *key,
                                                 char *out, size_t out_cap);
 
-/** Set a single config value via PUT /system/configs/{key}. */
+/**
+ * Set a single config value via PUT /system/configs/{key}.
+ *
+ * @param dev   Non-NULL authenticated session handle.
+ * @param key   Non-NULL config key.
+ * @param value Non-NULL config value string.
+ */
 QUADERNO_API quaderno_err_t quaderno_set_config(quaderno_t *dev, const char *key,
                                                 const char *value);
 
-/** Set device clock using an ISO-8601 UTC timestamp (e.g. "2026-11-27T12:00:00Z"). */
+/**
+ * Set device clock using an ISO-8601 UTC timestamp (e.g. "2026-11-27T12:00:00Z").
+ *
+ * @param dev         Non-NULL authenticated session handle.
+ * @param iso8601_utc Non-NULL ISO-8601 UTC timestamp string.
+ */
 QUADERNO_API quaderno_err_t quaderno_set_time(quaderno_t *dev, const char *iso8601_utc);
 
-/** Query current Wi-Fi association state (SSID is Base64-decoded automatically). */
+/**
+ * Query current Wi-Fi association state (SSID is Base64-decoded automatically).
+ *
+ * @param dev Non-NULL authenticated session handle.
+ * @param out [out] Non-NULL access point status struct.
+ * @return QUADERNO_OK, QUADERNO_ERR_WIFI_OFF (40304 when device Wi-Fi radio is off), or HTTP/network error.
+ */
 QUADERNO_API quaderno_err_t quaderno_wifi_state(quaderno_t *dev, quaderno_wifi_ap_t *out);
 
 /**
  * Trigger a Wi-Fi scan and return visible access points.
  *
- * @param dev Non-NULL session handle.
+ * @param dev Non-NULL authenticated session handle.
  * @param out [out] Non-NULL list; caller frees via quaderno_wifi_ap_list_free(out).
+ * @return QUADERNO_OK, QUADERNO_ERR_WIFI_OFF (40304), or HTTP/network error.
  */
 QUADERNO_API quaderno_err_t quaderno_wifi_scan(quaderno_t *dev, quaderno_wifi_ap_list_t *out);
 
-/** Fetch saved Wi-Fi profiles as raw JSON (free *json_out via quaderno_free_mem). */
+/**
+ * Fetch saved Wi-Fi profiles as raw JSON.
+ *
+ * @param dev      Non-NULL authenticated session handle.
+ * @param json_out [out] Optional; receives heap-allocated JSON (free via quaderno_free_mem).
+ */
 QUADERNO_API quaderno_err_t quaderno_wifi_list_json(quaderno_t *dev, char **json_out);
 
-/** Register a Wi-Fi network profile (request body is securely zeroized after send). */
+/**
+ * Register a Wi-Fi network profile (request body is securely zeroized after send).
+ *
+ * @param dev Non-NULL authenticated session handle.
+ * @param cfg Non-NULL Wi-Fi config (initialize with quaderno_wifi_config_init(); ssid & security required).
+ */
 QUADERNO_API quaderno_err_t quaderno_wifi_add(quaderno_t *dev, const quaderno_wifi_config_t *cfg);
 
-/** Delete a saved Wi-Fi profile identified by (ssid, security). */
+/**
+ * Delete a saved Wi-Fi profile identified by (ssid, security).
+ *
+ * @param dev      Non-NULL authenticated session handle.
+ * @param ssid     Non-NULL network SSID.
+ * @param security Non-NULL security type ("nonsec", "psk", or "eap").
+ */
 QUADERNO_API quaderno_err_t quaderno_wifi_delete(quaderno_t *dev, const char *ssid,
                                                  const char *security);
 
 /**
  * Query stylus button assignments and/or available choices as raw JSON.
  *
- * @param dev            Non-NULL session handle.
+ * @param dev            Non-NULL authenticated session handle.
  * @param assigning_only Non-zero to pass assigning_only=true.
  * @param choices_only   Non-zero to pass choices_only=true.
  * @param json_out       [out] Optional; receives heap-allocated JSON (free via quaderno_free_mem).
@@ -869,31 +1015,57 @@ QUADERNO_API quaderno_err_t quaderno_wifi_delete(quaderno_t *dev, const char *ss
 QUADERNO_API quaderno_err_t quaderno_pen_buttons_json(quaderno_t *dev, int assigning_only,
                                                       int choices_only, char **json_out);
 
-/** Update stylus button assignments via PUT /system/configs/pen_buttons_function. */
+/**
+ * Update stylus button assignments via PUT /system/configs/pen_buttons_function.
+ *
+ * @param dev  Non-NULL authenticated session handle.
+ * @param json Non-NULL JSON payload string.
+ */
 QUADERNO_API quaderno_err_t quaderno_set_pen_buttons_json(quaderno_t *dev, const char *json);
 
 /**
  * List installed CA or client certificates as raw JSON.
  *
- * @param dev          Non-NULL session handle.
+ * @param dev          Non-NULL authenticated session handle.
  * @param client_certs 0 = CA certs (/certificates/ca), non-zero = client certs (/certificates/client).
  * @param json_out     [out] Optional; receives heap-allocated JSON (free via quaderno_free_mem).
  */
 QUADERNO_API quaderno_err_t quaderno_certs_json(quaderno_t *dev, int client_certs,
                                                 char **json_out);
 
-/** Install a CA certificate from raw DER/PEM bytes (Base64-encoded automatically). */
+/**
+ * Install a CA certificate from raw DER/PEM bytes (Base64-encoded automatically).
+ *
+ * @param dev      Non-NULL authenticated session handle.
+ * @param name     Non-NULL display name for the certificate.
+ * @param filename Non-NULL filename (e.g. "ca.pem").
+ * @param data     Non-NULL certificate bytes.
+ * @param len      Byte length of data.
+ */
 QUADERNO_API quaderno_err_t quaderno_install_ca_cert(quaderno_t *dev, const char *name,
                                                      const char *filename,
                                                      const uint8_t *data, size_t len);
 
-/** Install a PKCS#12 client certificate (password may be NULL; JSON body is zeroized after send). */
+/**
+ * Install a PKCS#12 client certificate (password may be NULL; JSON body is zeroized after send).
+ *
+ * @param dev      Non-NULL authenticated session handle.
+ * @param name     Non-NULL display name for the certificate.
+ * @param filename Non-NULL filename (e.g. "client.p12").
+ * @param data     Non-NULL PKCS#12 bytes.
+ * @param len      Byte length of data.
+ * @param password Optional PKCS#12 passphrase (may be NULL).
+ */
 QUADERNO_API quaderno_err_t quaderno_install_client_cert(quaderno_t *dev, const char *name,
                                                          const char *filename,
                                                          const uint8_t *data, size_t len,
                                                          const char *password);
 
-/** Remove all installed CA and client certificates from the device. */
+/**
+ * Remove all installed CA and client certificates from the device.
+ *
+ * @param dev Non-NULL authenticated session handle.
+ */
 QUADERNO_API quaderno_err_t quaderno_clear_certs(quaderno_t *dev);
 
 /* --- Controls, screenshots, diagnostics, firmware & misc ----------------------- */
@@ -901,17 +1073,26 @@ QUADERNO_API quaderno_err_t quaderno_clear_certs(quaderno_t *dev);
 /**
  * Capture a device screenshot and stream image bytes into cb.
  *
- * @param dev       Non-NULL session handle.
+ * @param dev       Non-NULL authenticated session handle.
  * @param fmt       "jpeg"/"jpg" for JPEG (/screen_shot2), or "png"/NULL for PNG (/screen_shot).
  * @param cb        Non-NULL write sink callback.
  * @param userdata  Opaque context passed to cb.
  * @param bytes_out [out] Optional total bytes delivered to cb (may be NULL).
+ * @return QUADERNO_OK, QUADERNO_ERR_IO (cb aborted), or transport/HTTP error.
  */
 QUADERNO_API quaderno_err_t quaderno_screenshot(quaderno_t *dev, const char *fmt,
                                                 quaderno_write_cb cb, void *userdata,
                                                 int64_t *bytes_out);
 
-/** Stream the device diagnostic log archive from GET /system/controls/pastlog into cb. */
+/**
+ * Stream the device diagnostic log archive from GET /system/controls/pastlog into cb.
+ *
+ * @param dev       Non-NULL authenticated session handle.
+ * @param cb        Non-NULL write sink callback.
+ * @param userdata  Opaque context passed to cb.
+ * @param bytes_out [out] Optional total bytes delivered to cb (may be NULL).
+ * @return QUADERNO_OK, QUADERNO_ERR_IO (cb aborted), or transport/HTTP error.
+ */
 QUADERNO_API quaderno_err_t quaderno_download_pastlog(quaderno_t *dev, quaderno_write_cb cb,
                                                       void *userdata, int64_t *bytes_out);
 
@@ -925,45 +1106,97 @@ QUADERNO_API quaderno_err_t quaderno_clear_documents(quaderno_t *dev); /**< Eras
 /**
  * Display a status indication dialog on the QUADERNO screen.
  *
- * @param dev            Non-NULL session handle.
+ * @param dev            Non-NULL authenticated session handle.
  * @param dialog         Non-NULL dialog title, message, and button caption.
  * @param show_animation Non-zero to show progress animation.
  * @param id_out         [out] Optional buffer receiving the indication ID for update/dismiss.
  * @param id_cap         Capacity of id_out in bytes.
+ * @return QUADERNO_OK, QUADERNO_ERR_BUFFER_TOO_SMALL, or HTTP/network error.
  */
 QUADERNO_API quaderno_err_t quaderno_indicate(quaderno_t *dev, const quaderno_dialog_t *dialog,
                                               int show_animation, char *id_out, size_t id_cap);
 
-/** Update an active indication dialog identified by indication_id. */
+/**
+ * Update an active indication dialog identified by indication_id.
+ *
+ * @param dev            Non-NULL authenticated session handle.
+ * @param indication_id  Non-NULL indication ID returned by quaderno_indicate().
+ * @param dialog         Non-NULL replacement dialog parameters.
+ * @param show_animation Non-zero to show progress animation.
+ */
 QUADERNO_API quaderno_err_t quaderno_update_indication(quaderno_t *dev, const char *indication_id,
                                                        const quaderno_dialog_t *dialog,
                                                        int show_animation);
 
-/** Dismiss an active indication dialog identified by indication_id. */
+/**
+ * Dismiss an active indication dialog identified by indication_id.
+ *
+ * @param dev           Non-NULL authenticated session handle.
+ * @param indication_id Non-NULL indication ID returned by quaderno_indicate().
+ */
 QUADERNO_API quaderno_err_t quaderno_dismiss_indication(quaderno_t *dev,
                                                         const char *indication_id);
 
-/** Check battery and uploaded image readiness before starting a firmware update. */
+/**
+ * Check battery and uploaded image readiness before starting a firmware update.
+ *
+ * @param dev Non-NULL authenticated session handle.
+ * @param out [out] Non-NULL struct receiving battery_ok and image_file_ok flags (1/0).
+ */
 QUADERNO_API quaderno_err_t quaderno_firmware_precheck(quaderno_t *dev,
                                                        quaderno_firmware_precheck_t *out);
 
-/** Upload a firmware update package (.pkg) from local_path in 8 MiB chunks. */
+/**
+ * Upload a firmware update package (.pkg) from pkg_path in 8 MiB chunks.
+ *
+ * @param dev      Non-NULL authenticated session handle.
+ * @param pkg_path Non-NULL path to a readable local firmware package file.
+ * @param out      [out] Optional final upload acknowledgment (may be NULL).
+ */
 QUADERNO_API quaderno_err_t quaderno_upload_firmware(quaderno_t *dev, const char *pkg_path,
                                                      quaderno_upload_result_t *out);
 
-/** Trigger installation of an uploaded firmware package. */
+/**
+ * Trigger installation of an uploaded firmware package (reboots the device).
+ *
+ * @param dev Non-NULL authenticated session handle.
+ */
 QUADERNO_API quaderno_err_t quaderno_start_firmware_update(quaderno_t *dev);
 
-/** Notify the device of an external login result (success != 0 -> "success", else "failure"). */
+/**
+ * Notify the device of an external login result (success != 0 -> "success", else "failure").
+ *
+ * @param dev     Non-NULL authenticated session handle.
+ * @param success Non-zero for success, 0 for failure.
+ */
 QUADERNO_API quaderno_err_t quaderno_notify_login_result(quaderno_t *dev, int success);
 
-/** Notify the device of an external logout result (success != 0 -> "success", else "failure"). */
+/**
+ * Notify the device of an external logout result (success != 0 -> "success", else "failure").
+ *
+ * @param dev     Non-NULL authenticated session handle.
+ * @param success Non-zero for success, 0 for failure.
+ */
 QUADERNO_API quaderno_err_t quaderno_notify_logout_result(quaderno_t *dev, int success);
 
-/** Send a /notify/force_assigned notification payload with the given value string. */
+/**
+ * Send a /notify/force_assigned notification payload with the given value string.
+ *
+ * @param dev   Non-NULL authenticated session handle.
+ * @param value Non-NULL notification value string.
+ */
 QUADERNO_API quaderno_err_t quaderno_notify_force_assigned(quaderno_t *dev, const char *value);
 
-/** Install a signed custom application package (<= 64 MiB regular file) onto the device. */
+/**
+ * Install a signed custom application package (<= 64 MiB regular file) onto the device.
+ *
+ * @param dev                  Non-NULL authenticated session handle.
+ * @param pkg_path             Non-NULL path to the local application package file.
+ * @param application_id       Non-NULL application identifier.
+ * @param signature            Non-NULL package signature string.
+ * @param encrypted_key_crypto Non-NULL encrypted key string.
+ * @param iv                   Non-NULL initialization vector string.
+ */
 QUADERNO_API quaderno_err_t quaderno_install_custom_app(quaderno_t *dev, const char *pkg_path,
                                                         const char *application_id,
                                                         const char *signature,
@@ -973,7 +1206,7 @@ QUADERNO_API quaderno_err_t quaderno_install_custom_app(quaderno_t *dev, const c
 /**
  * Low-level escape hatch: issue an arbitrary authenticated JSON HTTP request.
  *
- * @param dev       Non-NULL session handle.
+ * @param dev       Non-NULL authenticated session handle.
  * @param method    Non-NULL HTTP verb (must not contain CR or LF).
  * @param path      Non-NULL request path starting with '/' (must not contain CR or LF).
  * @param json_body Optional JSON request body string, or NULL.
@@ -984,7 +1217,18 @@ QUADERNO_API quaderno_err_t quaderno_request_json(quaderno_t *dev, const char *m
                                                   const char *path, const char *json_body,
                                                   char **json_out);
 
-/* --- String & safety helpers --------------------------------------------------- */
+/* --- Path, string & safety helpers --------------------------------------------- */
+
+/**
+ * Normalize a remote device path to canonical "Document" or "Document/..." form
+ * (stripping leading/trailing '/' and mapping NULL, "", or "." to "Document").
+ *
+ * @param path    Raw remote path (NULL, "", or "." map to "Document").
+ * @param out     [out] Non-NULL destination buffer for the NUL-terminated normalized path.
+ * @param out_cap Capacity of out in bytes (> 0).
+ * @return QUADERNO_OK, QUADERNO_ERR_INVALID_ARG, or QUADERNO_ERR_BUFFER_TOO_SMALL.
+ */
+QUADERNO_API quaderno_err_t quaderno_norm_remote_path(const char *path, char *out, size_t out_cap);
 
 /**
  * Decode a canonical Base64 UTF-8 Wi-Fi SSID returned by the device API.
@@ -993,9 +1237,9 @@ QUADERNO_API quaderno_err_t quaderno_request_json(quaderno_t *dev, const char *m
  * @param raw     Non-NULL raw SSID string.
  * @param out     [out] Non-NULL destination buffer.
  * @param out_cap Capacity of out in bytes (> 0).
- * @return 0 on success, -1 on invalid arguments.
+ * @return QUADERNO_OK, QUADERNO_ERR_INVALID_ARG, or QUADERNO_ERR_BUFFER_TOO_SMALL.
  */
-QUADERNO_API int quaderno_decode_ssid(const char *raw, char *out, size_t out_cap);
+QUADERNO_API quaderno_err_t quaderno_decode_ssid(const char *raw, char *out, size_t out_cap);
 
 /**
  * Check whether name is a safe single local filename/folder component (path-traversal guard).
@@ -1014,9 +1258,9 @@ QUADERNO_API int quaderno_safe_local_name(const char *name);
  * @param text    Non-NULL input string.
  * @param out     [out] Non-NULL destination buffer.
  * @param out_cap Capacity of out in bytes (> 0).
- * @return 0 on success, -1 on invalid arguments.
+ * @return QUADERNO_OK, QUADERNO_ERR_INVALID_ARG, QUADERNO_ERR_BUFFER_TOO_SMALL, or QUADERNO_ERR_NOMEM.
  */
-QUADERNO_API int quaderno_sanitize_terminal(const char *text, char *out, size_t out_cap);
+QUADERNO_API quaderno_err_t quaderno_sanitize_terminal(const char *text, char *out, size_t out_cap);
 
 /* --- Memory cleanup helpers (all NULL-safe and zero-resetting) ----------------- */
 

@@ -231,7 +231,10 @@ struct MockTransport {
     MockDeviceState *state = nullptr;
 };
 
-int mock_connect(void *, const char *, uint16_t, int, const uint8_t *, size_t, int) { return 0; }
+quaderno_transport_rc_t mock_connect(void *, const char *, uint16_t, int,
+                                     const uint8_t *, size_t, int) {
+    return QUADERNO_TRANSPORT_OK;
+}
 
 quaderno_ssize_t mock_send(void *ctx, const void *buf, size_t len) {
     auto *mt = static_cast<MockTransport *>(ctx);
@@ -339,6 +342,7 @@ int main() {
     MockDeviceState state;
     std::string priv_pem = generate_test_rsa_pem();
     quaderno_options_t opts{};
+    quaderno_options_init(&opts);
     opts.addr = "127.0.0.1";
     opts.conn_mode = QUADERNO_CONN_DIRECT;
     opts.client_id = "cli-test";
@@ -360,13 +364,13 @@ int main() {
     }
 
     // 2. Trailing nonexistent folder (e.g. `qd put alpha.pdf Documents/Books`):
-    //    must upload NOTHING, create NO folder, and suggest existing 'Books'
+    //    must upload NOTHING, create NO folder, and suggest `-d` + existing 'Books'
     {
         auto r = run_put(dev, {pdf_a.string(), "Documents/Books"});
         assert(r.rc == qcli::EXIT_ERROR);
         assert(state.post_docs_count == 0);
         assert(state.post_folders_count == 0);
-        assert(r.err.find("neither a local file nor an existing device folder") != std::string::npos);
+        assert(r.err.find("local file not found: Documents/Books") != std::string::npos);
         assert(r.err.find("did you mean: 'Books'") != std::string::npos);
         assert(r.err.find("-d FOLDER") != std::string::npos);
     }
@@ -387,7 +391,7 @@ int main() {
         assert(r.rc == qcli::EXIT_ERROR);
         assert(state.post_docs_count == 0);
         assert(r.err.find("local file not found") != std::string::npos);
-        assert(r.err.find("pass -d ") != std::string::npos);
+        assert(r.err.find("pass '-d ") != std::string::npos);
     }
 
     // 5. Trailing local directory without -r must fail upfront without uploading alpha.pdf
@@ -407,9 +411,18 @@ int main() {
         assert(r.err.find("rejecting non-PDF") != std::string::npos);
     }
 
-    // 7. Trailing existing remote folder WITHOUT -d (`qd put alpha.pdf Books/Sailing`) succeeds!
+    // 7a. Trailing remote folder WITHOUT -d fails upfront (unambiguous grammar) with exact `-d` hint
     {
         auto r = run_put(dev, {pdf_a.string(), "Books/Sailing"});
+        assert(r.rc == qcli::EXIT_ERROR);
+        assert(state.post_docs_count == 0);
+        assert(r.err.find("local file not found: Books/Sailing") != std::string::npos);
+        assert(r.err.find("pass '-d Books/Sailing'") != std::string::npos);
+    }
+
+    // 7b. Explicit `-d Books/Sailing` uploads cleanly
+    {
+        auto r = run_put(dev, {"-d", "Books/Sailing", pdf_a.string()});
         assert(r.rc == qcli::EXIT_OK);
         assert(state.post_docs_count == 1);
         assert(r.out.find("uploaded Document/Books/Sailing/alpha.pdf") != std::string::npos);
@@ -474,6 +487,29 @@ int main() {
         assert(state.post_docs_count == before);
         assert(r2.err.find("skip Document/Books/MyDir/one.pdf: already exists") != std::string::npos);
         assert(r2.err.find("skip Document/Books/MyDir/dup.pdf: already exists") != std::string::npos);
+    }
+
+    // 14. Command-aware -v extraction: `mkdir -p -v Foo` extracts -v while `open -p -v` preserves value
+    {
+        bool v = false;
+        auto out = qcli::extract_subcommand_verbose("mkdir", {"-p", "-v", "Books/New"}, v);
+        assert(v == true);
+        assert((out == std::vector<std::string>{"-p", "Books/New"}));
+
+        v = false;
+        out = qcli::extract_subcommand_verbose("open", {"-p", "-v", "Books/a.pdf"}, v);
+        assert(v == false);
+        assert((out == std::vector<std::string>{"-p", "-v", "Books/a.pdf"}));
+
+        v = false;
+        out = qcli::extract_subcommand_verbose("put", {"-d", "Books", "-v", "a.pdf"}, v);
+        assert(v == true);
+        assert((out == std::vector<std::string>{"-d", "Books", "a.pdf"}));
+
+        v = false;
+        out = qcli::extract_subcommand_verbose("ls", {"--", "-v"}, v);
+        assert(v == false);
+        assert((out == std::vector<std::string>{"-v"}));
     }
 
     fs::remove_all(tmp, ec);

@@ -44,9 +44,21 @@ bool is_stdout_tty();
 bool is_stderr_tty();
 bool is_stdin_tty();
 
+/** Initialize process umask-derived file creation mode (call once at startup). */
+void init_file_mode();
+
 /** Enable/query global verbose diagnostics mode (`-v` / `--verbose`). */
 void set_verbose(bool enabled);
 bool is_verbose();
+
+/**
+ * Extract subcommand-level `-v` / `--verbose` flags using `cmd`'s own
+ * value-taking option table (so e.g. `mkdir -p -v Foo` treats `-p` as boolean
+ * while `open -p -v` preserves `-v` as `-p`'s argument).
+ */
+std::vector<std::string> extract_subcommand_verbose(const std::string &cmd,
+                                                    const std::vector<std::string> &raw_args,
+                                                    bool &verbose_out);
 
 /** Write a timestamped/prefixed diagnostic line to stderr when `-v` is active. */
 void vlog(const std::string &msg);

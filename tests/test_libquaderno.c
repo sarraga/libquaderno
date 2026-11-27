@@ -55,8 +55,8 @@ typedef struct mock_transport {
     int                  last_use_tls;
 } mock_transport_t;
 
-static int mock_connect(void *ctx, const char *host, uint16_t port, int use_tls,
-                        const uint8_t *pinned_der, size_t pinned_len, int timeout_ms) {
+static quaderno_transport_rc_t mock_connect(void *ctx, const char *host, uint16_t port, int use_tls,
+                                            const uint8_t *pinned_der, size_t pinned_len, int timeout_ms) {
     (void)host; (void)timeout_ms;
     mock_transport_t *m = (mock_transport_t *)ctx;
     m->connect_calls++;
@@ -65,9 +65,9 @@ static int mock_connect(void *ctx, const char *host, uint16_t port, int use_tls,
     if (use_tls && pinned_der && pinned_len > 0 && m->server_cert_der) {
         if (pinned_len != m->server_cert_len
             || memcmp(pinned_der, m->server_cert_der, pinned_len) != 0)
-            return -2;
+            return QUADERNO_TRANSPORT_ERR_CERT_PIN;
     }
-    return 0;
+    return QUADERNO_TRANSPORT_OK;
 }
 
 static size_t parse_content_length(const char *hdrs) {
@@ -234,10 +234,23 @@ static void make_self_signed_cert_der(uint8_t **der_out, size_t *len_out) {
 
 static void test_ipv6_and_utils(void) {
     char ip[64];
-    assert(quaderno_ipv6_from_serial("850000302014492", ip, sizeof(ip)) == 0);
+    assert(quaderno_ipv6_from_serial("850000302014492", ip, sizeof(ip)) == QUADERNO_OK);
     assert(strcmp(ip, "fe80::00e3:87ff:fe38:c266") == 0);
-    assert(quaderno_ipv6_from_serial("not-a-number", ip, sizeof(ip)) != 0);
-    assert(quaderno_ipv6_from_serial("", ip, sizeof(ip)) != 0);
+    assert(quaderno_ipv6_from_serial("850000302014492", ip, 8) == QUADERNO_ERR_BUFFER_TOO_SMALL);
+    assert(quaderno_ipv6_from_serial("not-a-number", ip, sizeof(ip)) == QUADERNO_ERR_INVALID_ARG);
+    assert(quaderno_ipv6_from_serial("", ip, sizeof(ip)) == QUADERNO_ERR_INVALID_ARG);
+
+    /* Canonical remote path normalization (single source of truth) */
+    char npath[64];
+    assert(quaderno_norm_remote_path("", npath, sizeof(npath)) == QUADERNO_OK
+           && strcmp(npath, "Document") == 0);
+    assert(quaderno_norm_remote_path(".", npath, sizeof(npath)) == QUADERNO_OK
+           && strcmp(npath, "Document") == 0);
+    assert(quaderno_norm_remote_path("/Books/Sailing/", npath, sizeof(npath)) == QUADERNO_OK
+           && strcmp(npath, "Document/Books/Sailing") == 0);
+    assert(quaderno_norm_remote_path("Document/Books/", npath, sizeof(npath)) == QUADERNO_OK
+           && strcmp(npath, "Document/Books") == 0);
+    assert(quaderno_norm_remote_path("Books", npath, 6) == QUADERNO_ERR_BUFFER_TOO_SMALL);
 
     const char *sample = "{\"a\":\"hi\\n\\\"world\\\"\",\"n\":42,\"big\":9007199254740993,\"b\":true,\"arr\":[1,2]}";
     qjson_doc_t *doc = qjson_parse(sample, strlen(sample));
@@ -254,10 +267,14 @@ static void test_ipv6_and_utils(void) {
     qbuf_t enc;
     qbuf_init(&enc);
     qbuf_append_url_enc(&enc, "Document/My Notes (1).pdf");
-    assert(strcmp(enc.data, "Document%2FMy%20Notes%20%281%29.pdf") == 0);
+    assert(qbuf_ok(&enc) && strcmp(enc.data, "Document%2FMy%20Notes%20%281%29.pdf") == 0);
+    /* Sticky error flag stops further appends cleanly */
+    enc.err = -1;
+    assert(!qbuf_ok(&enc));
+    assert(qbuf_append_str(&enc, "ignored") == -1);
     qbuf_free(&enc);
 
-    printf("  [PASS] ipv6 derivation & json/url helpers\n");
+    printf("  [PASS] ipv6 derivation, path norm, sticky qbuf & json/url helpers\n");
 }
 
 /* ==========================================================================
@@ -738,6 +755,14 @@ static void api_mock_handler(const mock_req_t *req, void *ud, int *status,
         *status = 204;
     } else if (strcmp(req->method, "POST") == 0 && strncmp(req->path, "/custom_apps/install?", 21) == 0) {
         *status = 204;
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/register/information") == 0) {
+        qbuf_append_str(resp, "{\"model_name\":\"FMVDP41\",\"serial_number\":\"850000302014492\",\"sku_code\":\"A4\",\"device_color\":\"white\"}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/register/serial_number") == 0) {
+        qbuf_append_str(resp, "{\"value\":\"850000302014492\"}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/err/40007") == 0) {
+        *status = 400; qbuf_append_str(resp, "{\"error_code\":\"40007\",\"message\":\"conflict\"}");
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/err/40304") == 0) {
+        *status = 403; qbuf_append_str(resp, "{\"error_code\":\"40304\",\"message\":\"wifi off\"}");
     } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/err/404") == 0) {
         *status = 404; qbuf_append_str(resp, "{\"error_code\":\"40400\"}");
     } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/err/423") == 0) {
@@ -767,7 +792,7 @@ static void test_api_and_auth(const uint8_t *cert_der, size_t cert_len) {
     uint8_t bad_pin[4] = { 1, 2, 3, 4 };
     mock_transport_t *mt_bad = mock_transport_new(api_mock_handler, &st, cert_der, cert_len);
     quaderno_options_t opts;
-    memset(&opts, 0, sizeof(opts));
+    quaderno_options_init(&opts);
     opts.addr = "127.0.0.1";
     opts.conn_mode = QUADERNO_CONN_DIRECT;
     opts.client_id = "cid-1";
@@ -793,13 +818,30 @@ static void test_api_and_auth(const uint8_t *cert_der, size_t cert_len) {
     assert(quaderno_ping(dev) == QUADERNO_OK);
     assert(st.auth_count == 2);
 
+    /* Pre-auth :8080 endpoints route through dev->transport (no bypass!) */
+    quaderno_device_info_t dinfo;
+    assert(quaderno_device_info(dev, &dinfo) == QUADERNO_OK);
+    assert(strcmp(dinfo.model_name, "FMVDP41") == 0
+           && strcmp(dinfo.serial_number, "850000302014492") == 0);
+    assert(mt->last_port == QUADERNO_HTTP_PORT && mt->last_use_tls == 0);
+    char serbuf[32];
+    assert(quaderno_serial_number(dev, serbuf, 4) == QUADERNO_ERR_BUFFER_TOO_SMALL);
+    assert(quaderno_serial_number(dev, serbuf, sizeof(serbuf)) == QUADERNO_OK
+           && strcmp(serbuf, "850000302014492") == 0);
+    /* Subsequent HTTPS call reconnects on :8443 TLS */
+    assert(quaderno_ping(dev) == QUADERNO_OK);
+    assert(mt->last_port == QUADERNO_HTTPS_PORT && mt->last_use_tls == 1);
+
     /* Error code mapping */
     char *raw = NULL;
+    assert(quaderno_request_json(dev, "GET", "/err/40007", NULL, &raw) == QUADERNO_ERR_EXISTS);
+    assert(quaderno_request_json(dev, "GET", "/err/40304", NULL, &raw) == QUADERNO_ERR_WIFI_OFF);
     assert(quaderno_request_json(dev, "GET", "/err/404", NULL, &raw) == QUADERNO_ERR_NOT_FOUND);
     assert(quaderno_request_json(dev, "GET", "/err/423", NULL, &raw) == QUADERNO_ERR_LOCKED);
     assert(quaderno_request_json(dev, "GET", "/err/507", NULL, &raw) == QUADERNO_ERR_STORAGE_FULL);
 
     char ver[32];
+    assert(quaderno_api_version(dev, ver, 2) == QUADERNO_ERR_BUFFER_TOO_SMALL);
     assert(quaderno_api_version(dev, ver, sizeof(ver)) == QUADERNO_OK && strcmp(ver, "2.1") == 0);
 
     /* Resolve, get, list_folder pagination, search */
@@ -821,7 +863,7 @@ static void test_api_and_auth(const uint8_t *cert_der, size_t cert_len) {
     quaderno_entry_list_free(&list);
 
     quaderno_search_opts_t sopts;
-    memset(&sopts, 0, sizeof(sopts));
+    quaderno_search_opts_init(&sopts);
     sopts.origin_folder_id = "f1";
     sopts.fields = "entry_id,title";
     sopts.use_v2 = 1;
@@ -881,7 +923,7 @@ static void test_api_and_auth(const uint8_t *cert_der, size_t cert_len) {
 
     quaderno_viewing_t vw;
     assert(quaderno_current_viewing(dev, &vw) == QUADERNO_OK);
-    assert(strcmp(vw.orientation, "portlait") == 0 && vw.count == 1 && vw.views[0].current_page == 3);
+    assert(strcmp(vw.orientation, "portrait") == 0 && vw.count == 1 && vw.views[0].current_page == 3);
     quaderno_viewing_free(&vw);
 
     char **marks = NULL; size_t mcount = 0;
@@ -911,6 +953,7 @@ static void test_api_and_auth(const uint8_t *cert_der, size_t cert_len) {
     assert(quaderno_document_process_json(dev, &raw) == QUADERNO_OK); quaderno_free_mem(raw);
     assert(quaderno_abort_document_process(dev, "c1") == QUADERNO_OK);
     assert(quaderno_get_configs_json(dev, 3, &raw) == QUADERNO_OK); quaderno_free_mem(raw);
+    assert(quaderno_get_config(dev, "use_mode", cfg, 3) == QUADERNO_ERR_BUFFER_TOO_SMALL);
     assert(quaderno_get_config(dev, "use_mode", cfg, sizeof(cfg)) == QUADERNO_OK && strcmp(cfg, "normal") == 0);
     assert(quaderno_set_config(dev, "use_mode", "kiosk") == QUADERNO_OK && st.seen_use_mode_wire == 1);
     assert(quaderno_get_config(dev, "annotations_permission", cfg, sizeof(cfg)) == QUADERNO_OK && strcmp(cfg, "yes") == 0);
@@ -924,8 +967,9 @@ static void test_api_and_auth(const uint8_t *cert_der, size_t cert_len) {
     quaderno_wifi_ap_list_free(&aplist);
     assert(quaderno_wifi_list_json(dev, &raw) == QUADERNO_OK); quaderno_free_mem(raw);
     quaderno_wifi_config_t wcfg;
-    memset(&wcfg, 0, sizeof(wcfg));
+    quaderno_wifi_config_init(&wcfg);
     wcfg.ssid = "HomeWiFi"; wcfg.security = "psk"; wcfg.passwd = "secret";
+    wcfg.dhcp = QUADERNO_TRISTATE_TRUE; wcfg.proxy = QUADERNO_TRISTATE_FALSE;
     assert(quaderno_wifi_add(dev, &wcfg) == QUADERNO_OK);
     assert(quaderno_wifi_delete(dev, "HomeWiFi", "psk") == QUADERNO_OK);
 
@@ -958,7 +1002,7 @@ static void test_api_and_auth(const uint8_t *cert_der, size_t cert_len) {
     assert(quaderno_dismiss_indication(dev, "ind-1") == QUADERNO_OK);
 
     quaderno_firmware_precheck_t pre;
-    assert(quaderno_firmware_precheck(dev, &pre) == QUADERNO_OK && strcmp(pre.battery, "ok") == 0);
+    assert(quaderno_firmware_precheck(dev, &pre) == QUADERNO_OK && pre.battery_ok == 1 && pre.image_file_ok == 1);
     assert(quaderno_upload_firmware(dev, fpath, &ures) == QUADERNO_OK && ures.completed == 1);
     assert(quaderno_start_firmware_update(dev) == QUADERNO_OK);
 
@@ -1078,10 +1122,14 @@ static void test_hardening(const uint8_t *cert_der, size_t cert_len) {
     /* 3. Base64 SSID decoding, safe local names, terminal sanitization */
     {
         char buf[128];
-        assert(quaderno_decode_ssid("SG9tZVdpRmk=", buf, sizeof(buf)) == 0 && strcmp(buf, "HomeWiFi") == 0);
-        assert(quaderno_decode_ssid("PlainSSID", buf, sizeof(buf)) == 0 && strcmp(buf, "PlainSSID") == 0);
+        assert(quaderno_decode_ssid("SG9tZVdpRmk=", buf, sizeof(buf)) == QUADERNO_OK
+               && strcmp(buf, "HomeWiFi") == 0);
+        assert(quaderno_decode_ssid("SG9tZVdpRmk=", buf, 4) == QUADERNO_ERR_BUFFER_TOO_SMALL);
+        assert(quaderno_decode_ssid("PlainSSID", buf, sizeof(buf)) == QUADERNO_OK
+               && strcmp(buf, "PlainSSID") == 0);
         /* Base64("\x1b[31m") = "G1szMW0=" -> control char rejected, kept verbatim */
-        assert(quaderno_decode_ssid("G1szMW0=", buf, sizeof(buf)) == 0 && strcmp(buf, "G1szMW0=") == 0);
+        assert(quaderno_decode_ssid("G1szMW0=", buf, sizeof(buf)) == QUADERNO_OK
+               && strcmp(buf, "G1szMW0=") == 0);
 
         assert(quaderno_safe_local_name("Notes (1).pdf") == 1);
         assert(quaderno_safe_local_name("") == 0);
@@ -1091,7 +1139,8 @@ static void test_hardening(const uint8_t *cert_der, size_t cert_len) {
         assert(quaderno_safe_local_name("..\\evil.pdf") == 0);
 
         const char *dirty = "Evil\x1b]52;c;YQ==\x07\r\xc2\x9b" "31mSSID\tOK\n";
-        assert(quaderno_sanitize_terminal(dirty, buf, sizeof(buf)) == 0);
+        assert(quaderno_sanitize_terminal(dirty, buf, 4) == QUADERNO_ERR_BUFFER_TOO_SMALL);
+        assert(quaderno_sanitize_terminal(dirty, buf, sizeof(buf)) == QUADERNO_OK);
         assert(strchr(buf, '\x1b') == NULL && strchr(buf, '\x07') == NULL && strchr(buf, '\r') == NULL);
         assert(strstr(buf, "\\x9b") != NULL && strstr(buf, "\tOK\n") != NULL);
     }
@@ -1179,8 +1228,8 @@ static void test_hardening(const uint8_t *cert_der, size_t cert_len) {
         quaderno_wifi_ap_t ap;
         assert(quaderno_wifi_state(dev, &ap) == QUADERNO_OK && strcmp(ap.ssid, "HomeWiFi") == 0);
 
-        /* HTTP 403 with firmware policy error_code (e.g. 40304 Wi-Fi off) -> ERR_HTTP; bare 403 -> ERR_AUTH */
-        assert(quaderno_request_json(dev, "GET", "/test/403_policy", NULL, NULL) == QUADERNO_ERR_HTTP);
+        /* HTTP 403 with 40304 (Wi-Fi off) -> ERR_WIFI_OFF; bare 403 -> ERR_AUTH */
+        assert(quaderno_request_json(dev, "GET", "/test/403_policy", NULL, NULL) == QUADERNO_ERR_WIFI_OFF);
         assert(quaderno_last_error(dev)->http_status == 403
                && strcmp(quaderno_last_error(dev)->device_code, "40304") == 0);
         assert(quaderno_request_json(dev, "GET", "/test/403_bare", NULL, NULL) == QUADERNO_ERR_AUTH);
@@ -1217,10 +1266,10 @@ typedef struct raw_http_mock {
     int                 *destroy_count;
 } raw_http_mock_t;
 
-static int raw_connect(void *ctx, const char *host, uint16_t port, int use_tls,
-                       const uint8_t *pinned_der, size_t pinned_len, int timeout_ms) {
+static quaderno_transport_rc_t raw_connect(void *ctx, const char *host, uint16_t port, int use_tls,
+                                           const uint8_t *pinned_der, size_t pinned_len, int timeout_ms) {
     (void)ctx; (void)host; (void)port; (void)use_tls; (void)pinned_der; (void)pinned_len; (void)timeout_ms;
-    return 0;
+    return QUADERNO_TRANSPORT_OK;
 }
 
 static quaderno_ssize_t raw_send(void *ctx, const void *buf, size_t len) {
@@ -1368,34 +1417,43 @@ static void test_audit_regressions(const uint8_t *cert_der, size_t cert_len) {
         for (size_t i = 0; i < 3; ++i) {
             raw_http_mock_t *rm = raw_mock_new(bad_responses[i], NULL);
             quaderno_options_t opts;
-            memset(&opts, 0, sizeof(opts));
+            quaderno_options_init(&opts);
             opts.addr = "127.0.0.1";
             opts.conn_mode = QUADERNO_CONN_DIRECT;
             opts.transport = &rm->vtable;
             quaderno_error_t err;
             quaderno_t *dev = quaderno_new(&opts, &err);
             assert(dev != NULL);
-            char *out = NULL;
-            quaderno_err_t rc = quaderno_request_json(dev, "GET", "/ping", NULL, &out);
+            quaderno_device_info_t dinfo;
+            quaderno_err_t rc = quaderno_device_info(dev, &dinfo);
             assert(rc == QUADERNO_ERR_PROTOCOL);
-            assert(out == NULL);
             quaderno_free(dev);
         }
 
-        raw_http_mock_t *rm = raw_mock_new("HTTP/1.1 204 No Content\r\n\r\n", NULL);
+        char *priv = NULL, *pub = NULL;
+        assert(q_crypto_generate_keypair(&priv, &pub) == 0);
+        free(pub);
+        api_mock_state_t st;
+        memset(&st, 0, sizeof(st));
+        mock_transport_t *mt = mock_transport_new(api_mock_handler, &st, cert_der, cert_len);
         quaderno_options_t opts;
-        memset(&opts, 0, sizeof(opts));
+        quaderno_options_init(&opts);
         opts.addr = "127.0.0.1";
         opts.conn_mode = QUADERNO_CONN_DIRECT;
-        opts.transport = &rm->vtable;
+        opts.client_id = "cid-crlf";
+        opts.private_key_pem = priv;
+        opts.pinned_cert_der = cert_der;
+        opts.pinned_cert_len = cert_len;
+        opts.transport = &mt->vtable;
         quaderno_error_t err;
-        quaderno_t *dev = quaderno_new(&opts, &err);
+        quaderno_t *dev = quaderno_connect(&opts, &err);
         assert(dev != NULL);
         char *out = NULL;
         assert(quaderno_request_json(dev, "GET", "/ping HTTP/1.1\r\nX-Injected: 1", NULL, &out) == QUADERNO_ERR_INVALID_ARG);
         assert(quaderno_request_json(dev, "GET\r\n", "/ping", NULL, &out) == QUADERNO_ERR_INVALID_ARG);
         assert(quaderno_upload_stream(dev, "root", "x.pdf", NULL, -1, dummy_read_cb, NULL, NULL, 0) == QUADERNO_ERR_INVALID_ARG);
         quaderno_free(dev);
+        free(priv);
     }
 
     /* 4. Partial-ack chunked upload rewinds FILE * to current_bytes */
@@ -1435,6 +1493,383 @@ static void test_audit_regressions(const uint8_t *cert_der, size_t cert_len) {
     printf("  [PASS] audit regressions (transport lifecycle, HTTP overflow/CRLF, upload rewind, 0700)\n");
 }
 
+/* ==========================================================================
+ * Test 6: v2.0.0 Parnas/Liskov contracts (auth invariant, safe retry policy,
+ *         pair LSP verification + ownership, custom discovery, struct_size)
+ * ========================================================================== */
+
+typedef struct fault_mock {
+    quaderno_transport_t vtable;
+    qbuf_t               rx;
+    qbuf_t               tx;
+    size_t               tx_off;
+    int                  connect_calls;
+    int                  req_calls;
+    int                  drop_next_read_zero;     /* simulate stale keep-alive drop before headers */
+    int                  truncate_body_after_4;   /* send CL=10 headers + 4 bytes then EOF */
+    int                  drop_post_eof;           /* drop POST before headers */
+} fault_mock_t;
+
+static quaderno_transport_rc_t fm_connect(void *ctx, const char *host, uint16_t port, int use_tls,
+                                          const uint8_t *pinned_der, size_t pinned_len, int timeout_ms) {
+    (void)host; (void)port; (void)use_tls; (void)pinned_der; (void)pinned_len; (void)timeout_ms;
+    fault_mock_t *f = (fault_mock_t *)ctx;
+    f->connect_calls++;
+    return QUADERNO_TRANSPORT_OK;
+}
+
+static quaderno_ssize_t fm_send(void *ctx, const void *buf, size_t len) {
+    fault_mock_t *f = (fault_mock_t *)ctx;
+    qbuf_append(&f->rx, buf, len);
+    char *sep = f->rx.data ? strstr(f->rx.data, "\r\n\r\n") : NULL;
+    if (!sep) return (quaderno_ssize_t)len;
+    size_t hdr_len = (size_t)(sep - f->rx.data);
+    char hdr[1024];
+    size_t clen = hdr_len < sizeof(hdr) - 1 ? hdr_len : sizeof(hdr) - 1;
+    memcpy(hdr, f->rx.data, clen);
+    hdr[clen] = '\0';
+    size_t body_len = parse_content_length(hdr);
+    if (f->rx.len < hdr_len + 4 + body_len) return (quaderno_ssize_t)len;
+    f->rx.len = 0;
+
+    char method[16] = { 0 }, path[256] = { 0 };
+    sscanf(hdr, "%15s %255s", method, path);
+    f->tx.len = 0;
+    f->tx_off = 0;
+
+    if (strncmp(path, "/auth/nonce/", 12) == 0) {
+        qbuf_append_str(&f->tx, "HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n{\"nonce\":\"f-n-1\"}");
+        return (quaderno_ssize_t)len;
+    }
+    if (strcmp(path, "/auth") == 0) {
+        qbuf_append_str(&f->tx, "HTTP/1.1 204 No Content\r\nSet-Cookie: Credentials=ftok; Path=/\r\nContent-Length: 0\r\n\r\n");
+        return (quaderno_ssize_t)len;
+    }
+
+    f->req_calls++;
+    if (f->drop_next_read_zero) {
+        f->drop_next_read_zero = 0;
+        /* Return empty tx -> recv() immediately yields 0 (stale keep-alive EOF) */
+        return (quaderno_ssize_t)len;
+    }
+    if (strcmp(method, "POST") == 0 && f->drop_post_eof) {
+        f->drop_post_eof = 0;
+        return (quaderno_ssize_t)len;
+    }
+    if (strcmp(path, "/documents/mid/file") == 0 && f->truncate_body_after_4) {
+        qbuf_append_str(&f->tx, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nABCD");
+        return (quaderno_ssize_t)len;
+    }
+    if (strcmp(path, "/documents/sink/file") == 0) {
+        qbuf_append_str(&f->tx, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n12345678");
+        return (quaderno_ssize_t)len;
+    }
+    qbuf_append_str(&f->tx, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+    return (quaderno_ssize_t)len;
+}
+
+static quaderno_ssize_t fm_recv(void *ctx, void *buf, size_t len) {
+    fault_mock_t *f = (fault_mock_t *)ctx;
+    if (f->tx_off >= f->tx.len) return 0;
+    size_t avail = f->tx.len - f->tx_off;
+    size_t n = avail < len ? avail : len;
+    memcpy(buf, f->tx.data + f->tx_off, n);
+    f->tx_off += n;
+    return (quaderno_ssize_t)n;
+}
+
+static void fm_close(void *ctx) {
+    fault_mock_t *f = (fault_mock_t *)ctx;
+    f->rx.len = 0; f->tx.len = 0; f->tx_off = 0;
+}
+
+static void fm_destroy(void *ctx) {
+    fault_mock_t *f = (fault_mock_t *)ctx;
+    qbuf_free(&f->rx);
+    qbuf_free(&f->tx);
+    free(f);
+}
+
+static fault_mock_t *fault_mock_new(void) {
+    fault_mock_t *f = calloc(1, sizeof(*f));
+    assert(f != NULL);
+    qbuf_init(&f->rx);
+    qbuf_init(&f->tx);
+    f->vtable.ctx = f;
+    f->vtable.connect = fm_connect;
+    f->vtable.send = fm_send;
+    f->vtable.recv = fm_recv;
+    f->vtable.close = fm_close;
+    f->vtable.destroy = fm_destroy;
+    return f;
+}
+
+static size_t abort_write_cb(const void *data, size_t len, void *ud) {
+    (void)data; (void)len;
+    int *calls = (int *)ud;
+    (*calls)++;
+    return 0; /* signal write failure */
+}
+
+/* Mock pairing server + HTTPS post-pair verification handler */
+typedef struct full_pair_mock {
+    mock_pair_server_t pair_srv;
+    int                seen_info_8080;
+    int                seen_auth_8443;
+    int               *destroy_count;
+} full_pair_mock_t;
+
+typedef struct tracked_mock_transport {
+    mock_transport_t base;
+    int             *destroy_count;
+    int             *seen_tls_8443;
+} tracked_mock_transport_t;
+
+static quaderno_transport_rc_t tracked_connect(void *ctx, const char *host, uint16_t port, int use_tls,
+                                               const uint8_t *pinned_der, size_t pinned_len, int timeout_ms) {
+    tracked_mock_transport_t *tm = (tracked_mock_transport_t *)ctx;
+    quaderno_transport_rc_t rc = mock_connect(&tm->base, host, port, use_tls, pinned_der, pinned_len, timeout_ms);
+    if (rc == QUADERNO_TRANSPORT_OK && use_tls && port == QUADERNO_HTTPS_PORT
+        && pinned_der && pinned_len > 0 && tm->seen_tls_8443) {
+        (*tm->seen_tls_8443)++;
+    }
+    return rc;
+}
+
+static void tracked_destroy(void *ctx) {
+    tracked_mock_transport_t *tm = (tracked_mock_transport_t *)ctx;
+    if (tm->destroy_count) (*tm->destroy_count)++;
+    qbuf_free(&tm->base.rx);
+    qbuf_free(&tm->base.tx);
+    free(tm);
+}
+
+static void full_pair_handler(const mock_req_t *req, void *ud, int *status,
+                              char *extra_hdrs, size_t extra_cap, qbuf_t *resp) {
+    full_pair_mock_t *fp = (full_pair_mock_t *)ud;
+    if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/register/information") == 0) {
+        fp->seen_info_8080++;
+        qbuf_append_str(resp, "{\"serial_number\":\"850000302014492\"}");
+        return;
+    }
+    if (strcmp(req->method, "GET") == 0 && strncmp(req->path, "/auth/nonce/", 12) == 0) {
+        qbuf_append_str(resp, "{\"nonce\":\"verify-nonce\"}");
+        return;
+    }
+    if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/auth") == 0) {
+        fp->seen_auth_8443++;
+        *status = 204;
+        q_strlcpy(extra_hdrs, "Set-Cookie: Credentials=vtok; Path=/\r\n", extra_cap);
+        return;
+    }
+    pair_server_handler(req, &fp->pair_srv, status, extra_hdrs, extra_cap, resp);
+}
+
+typedef struct mock_discovery {
+    quaderno_discovery_t vtable;
+    const char          *addr;
+    int                 *destroy_count;
+} mock_discovery_t;
+
+static quaderno_err_t mock_disc_fn(void *ctx, const char *serial_hint,
+                                   char *addr_out, size_t addr_cap, int timeout_ms,
+                                   char *err_out, size_t err_cap) {
+    (void)serial_hint; (void)timeout_ms; (void)err_out; (void)err_cap;
+    mock_discovery_t *d = (mock_discovery_t *)ctx;
+    return q_copy_cstr(d->addr, addr_out, addr_cap);
+}
+
+static void mock_disc_destroy(void *ctx) {
+    mock_discovery_t *d = (mock_discovery_t *)ctx;
+    if (d->destroy_count) (*d->destroy_count)++;
+    free(d);
+}
+
+static quaderno_discovery_t *mock_discovery_new(const char *addr, int *destroy_count) {
+    mock_discovery_t *d = calloc(1, sizeof(*d));
+    assert(d != NULL);
+    d->addr = addr;
+    d->destroy_count = destroy_count;
+    d->vtable.ctx = d;
+    d->vtable.discover = mock_disc_fn;
+    d->vtable.destroy = mock_disc_destroy;
+    return &d->vtable;
+}
+
+static void test_v2_contracts(const uint8_t *cert_der, size_t cert_len) {
+    char *priv = NULL, *pub = NULL;
+    assert(q_crypto_generate_keypair(&priv, &pub) == 0);
+    free(pub);
+
+    /* 1. Unauthenticated quaderno_new() fails closed with QUADERNO_ERR_AUTH and 0 network calls */
+    {
+        fault_mock_t *fm = fault_mock_new();
+        quaderno_options_t opts;
+        quaderno_options_init(&opts);
+        opts.addr = "127.0.0.1";
+        opts.conn_mode = QUADERNO_CONN_DIRECT;
+        opts.transport = &fm->vtable;
+        quaderno_error_t err;
+        quaderno_t *dev = quaderno_new(&opts, &err);
+        assert(dev != NULL);
+        assert(quaderno_ping(dev) == QUADERNO_ERR_AUTH);
+        assert(fm->connect_calls == 0 && fm->req_calls == 0);
+        quaderno_free(dev);
+    }
+
+    /* 2. Retry policy: stale keep-alive GET retries once; mid-stream drop, sink abort & POST NEVER retry */
+    {
+        fault_mock_t *fm = fault_mock_new();
+        quaderno_options_t opts;
+        quaderno_options_init(&opts);
+        opts.addr = "127.0.0.1";
+        opts.conn_mode = QUADERNO_CONN_DIRECT;
+        opts.client_id = "cid-retry";
+        opts.private_key_pem = priv;
+        opts.transport = &fm->vtable;
+        quaderno_error_t err;
+        quaderno_t *dev = quaderno_connect(&opts, &err);
+        assert(dev != NULL && fm->connect_calls == 1);
+
+        /* 2a. Stale keep-alive drop before headers on idempotent GET retries once and succeeds */
+        fm->req_calls = 0;
+        fm->drop_next_read_zero = 1;
+        assert(quaderno_ping(dev) == QUADERNO_OK);
+        assert(fm->req_calls == 2 && fm->connect_calls == 2);
+
+        /* 2b. Mid-stream drop after 4 bytes MUST NOT retry (no duplicated output!) */
+        fm->req_calls = 0;
+        fm->truncate_body_after_4 = 1;
+        qbuf_t dl;
+        qbuf_init(&dl);
+        int64_t dl_bytes = 0;
+        assert(quaderno_download(dev, "mid", -1, -1, collect_buf_cb, &dl, &dl_bytes)
+               == QUADERNO_ERR_UNREACHABLE);
+        assert(fm->req_calls == 1);
+        assert(dl.len == 4 && memcmp(dl.data, "ABCD", 4) == 0);
+        qbuf_free(&dl);
+        fm->truncate_body_after_4 = 0;
+
+        /* Re-establish keep-alive connection */
+        assert(quaderno_ping(dev) == QUADERNO_OK);
+
+        /* 2c. Write callback abort returns QUADERNO_ERR_IO and NEVER retries */
+        fm->req_calls = 0;
+        int cb_calls = 0;
+        assert(quaderno_download(dev, "sink", -1, -1, abort_write_cb, &cb_calls, NULL)
+               == QUADERNO_ERR_IO);
+        assert(fm->req_calls == 1 && cb_calls == 1);
+
+        /* Re-establish keep-alive connection */
+        assert(quaderno_ping(dev) == QUADERNO_OK);
+
+        /* 2d. Non-idempotent POST MUST NOT retry on stale keep-alive drop */
+        fm->req_calls = 0;
+        fm->drop_post_eof = 1;
+        char fid[32];
+        assert(quaderno_create_folder(dev, "root", "NoDup", NULL, fid, sizeof(fid))
+               == QUADERNO_ERR_UNREACHABLE);
+        assert(fm->req_calls == 1);
+
+        quaderno_free(dev);
+    }
+
+    /* 3. quaderno_pair() runs HTTPS+cert-pin verification through custom transport & owns it */
+    {
+        char tmpl[] = "/tmp/libquaderno_pair_v2_XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        assert(dir != NULL);
+
+        full_pair_mock_t fp;
+        memset(&fp, 0, sizeof(fp));
+        pair_server_init(&fp.pair_srv, "87654321", 0, cert_der, cert_len);
+
+        int destroyed = 0, seen_tls_8443 = 0;
+        tracked_mock_transport_t *tm = calloc(1, sizeof(*tm));
+        assert(tm != NULL);
+        qbuf_init(&tm->base.rx);
+        qbuf_init(&tm->base.tx);
+        tm->base.handler = full_pair_handler;
+        tm->base.ud = &fp;
+        tm->base.server_cert_der = cert_der;
+        tm->base.server_cert_len = cert_len;
+        tm->destroy_count = &destroyed;
+        tm->seen_tls_8443 = &seen_tls_8443;
+        tm->base.vtable.ctx = tm;
+        tm->base.vtable.connect = tracked_connect;
+        tm->base.vtable.send = mock_send;
+        tm->base.vtable.recv = mock_recv;
+        tm->base.vtable.close = mock_close;
+        tm->base.vtable.destroy = tracked_destroy;
+
+        quaderno_options_t popts;
+        quaderno_options_init(&popts);
+        popts.addr = "127.0.0.1";
+        popts.conn_mode = QUADERNO_CONN_DIRECT;
+        popts.config_dir = dir;
+        popts.transport = &tm->base.vtable;
+
+        quaderno_error_t err;
+        quaderno_err_t rc = quaderno_pair(&popts, test_pin_cb, (void *)"87654321", 1, &err);
+        assert(rc == QUADERNO_OK);
+        assert(fp.seen_info_8080 == 1);
+        assert(fp.seen_auth_8443 == 1);
+        assert(seen_tls_8443 == 1);
+        assert(destroyed == 1);
+
+        free(fp.pair_srv.wrapped_es_cert);
+        const char *files[] = { "deviceid.dat", "privatekey.dat", "publickey.dat", "devicecert.bin", "serial.dat" };
+        char p[256];
+        for (size_t i = 0; i < 5; ++i) {
+            snprintf(p, sizeof(p), "%s/%s", dir, files[i]);
+            unlink(p);
+        }
+        rmdir(dir);
+    }
+
+    /* 4. Custom quaderno_discovery_t injection + struct_size validation */
+    {
+        int disc_destroyed = 0;
+        quaderno_discovery_t *disc = mock_discovery_new("192.0.2.77", &disc_destroyed);
+
+        quaderno_discover_opts_t dopts;
+        quaderno_discover_opts_init(&dopts);
+        dopts.discovery = disc;
+        char addr[64] = { 0 };
+        assert(quaderno_discover_ex(&dopts, addr, sizeof(addr), NULL, 0) == QUADERNO_OK);
+        assert(strcmp(addr, "192.0.2.77") == 0);
+        assert(disc_destroyed == 0); /* discover_ex borrows discovery */
+        disc->destroy(disc->ctx);
+        assert(disc_destroyed == 1);
+
+        /* Via quaderno_options_t (owned & destroyed by quaderno_new) */
+        disc_destroyed = 0;
+        quaderno_options_t opts;
+        quaderno_options_init(&opts);
+        opts.discovery = mock_discovery_new("192.0.2.88", &disc_destroyed);
+        quaderno_error_t err;
+        quaderno_t *dev = quaderno_new(&opts, &err);
+        assert(dev != NULL);
+        assert(strcmp(quaderno_addr(dev), "192.0.2.88") == 0);
+        assert(disc_destroyed == 1);
+        quaderno_free(dev);
+
+        /* Invalid struct_size rejected cleanly */
+        quaderno_options_t bad_opts;
+        quaderno_options_init(&bad_opts);
+        bad_opts.struct_size = 4;
+        assert(quaderno_new(&bad_opts, &err) == NULL && err.code == QUADERNO_ERR_INVALID_ARG);
+
+        quaderno_discover_opts_t bad_dopts;
+        quaderno_discover_opts_init(&bad_dopts);
+        bad_dopts.struct_size = 4;
+        assert(quaderno_discover_ex(&bad_dopts, addr, sizeof(addr), NULL, 0) == QUADERNO_ERR_INVALID_ARG);
+    }
+
+    free(priv);
+    printf("  [PASS] v2.0 contracts (auth invariant, safe retry, pair LSP, custom discovery, struct_size)\n");
+}
+
 int main(void) {
     printf("Running libquaderno C11 test suite...\n");
     uint8_t *cert_der = NULL;
@@ -1446,6 +1881,7 @@ int main(void) {
     test_api_and_auth(cert_der, cert_len);
     test_hardening(cert_der, cert_len);
     test_audit_regressions(cert_der, cert_len);
+    test_v2_contracts(cert_der, cert_len);
 
     free(cert_der);
     printf("test_libquaderno: ALL PASSED\n");

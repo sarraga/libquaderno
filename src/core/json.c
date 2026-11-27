@@ -1,11 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * json.c — Dynamic byte buffer, string/URL utilities, and yyjson-backed JSON DOM.
- *
- * By default, vendors yyjson 0.13.0 with `yyjson_api` defined as `static` so
- * zero yyjson symbols are exported from libquaderno (preventing static/dynamic
- * symbol collisions with host applications that also link yyjson).
- * Define QUADERNO_USE_SYSTEM_YYJSON to link against a system yyjson instead.
+ * json.c — Sticky-error dynamic byte buffer, bounds-checked string/path helpers,
+ * and yyjson-backed JSON DOM.
  */
 
 #include "internal.h"
@@ -44,7 +40,7 @@
 #  endif
 #endif
 
-/* --- String / error helpers --------------------------------------------------- */
+/* --- String & error helpers --------------------------------------------------- */
 
 char *q_strdup(const char *s) {
     if (!s) return NULL;
@@ -64,6 +60,21 @@ void q_strlcpy(char *dst, const char *src, size_t cap) {
     if (n >= cap) n = cap - 1;
     memcpy(dst, src, n);
     dst[n] = '\0';
+}
+
+quaderno_err_t q_copy_cstr(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0) return QUADERNO_ERR_INVALID_ARG;
+    if (!src) {
+        dst[0] = '\0';
+        return QUADERNO_OK;
+    }
+    size_t n = strlen(src);
+    if (n >= cap) {
+        dst[0] = '\0';
+        return QUADERNO_ERR_BUFFER_TOO_SMALL;
+    }
+    memcpy(dst, src, n + 1);
+    return QUADERNO_OK;
 }
 
 void q_err_clear(quaderno_error_t *e) {
@@ -89,12 +100,13 @@ quaderno_err_t q_err_set(quaderno_error_t *e, quaderno_err_t code, int http_stat
     return code;
 }
 
-/* --- Dynamic buffer ----------------------------------------------------------- */
+/* --- Dynamic buffer with sticky allocation error ------------------------------ */
 
 void qbuf_init(qbuf_t *b) {
     b->data = NULL;
     b->len = 0;
     b->cap = 0;
+    b->err = 0;
 }
 
 void qbuf_free(qbuf_t *b) {
@@ -102,10 +114,15 @@ void qbuf_free(qbuf_t *b) {
     b->data = NULL;
     b->len = 0;
     b->cap = 0;
+    b->err = 0;
 }
 
 int qbuf_reserve(qbuf_t *b, size_t extra) {
-    if (extra > SIZE_MAX - 1u - b->len) return -1;
+    if (b->err) return -1;
+    if (extra > SIZE_MAX - 1u - b->len) {
+        b->err = 1;
+        return -1;
+    }
     size_t need = b->len + extra + 1u;
     if (need <= b->cap) return 0;
     size_t ncap = b->cap ? b->cap : 128u;
@@ -117,14 +134,17 @@ int qbuf_reserve(qbuf_t *b, size_t extra) {
         ncap *= 2u;
     }
     char *p = realloc(b->data, ncap);
-    if (!p) return -1;
+    if (!p) {
+        b->err = 1;
+        return -1;
+    }
     b->data = p;
     b->cap = ncap;
     return 0;
 }
 
 int qbuf_append(qbuf_t *b, const void *src, size_t n) {
-    if (qbuf_reserve(b, n) != 0) return -1;
+    if (b->err || qbuf_reserve(b, n) != 0) return -1;
     if (n > 0) memcpy(b->data + b->len, src, n);
     b->len += n;
     b->data[b->len] = '\0';
@@ -132,16 +152,23 @@ int qbuf_append(qbuf_t *b, const void *src, size_t n) {
 }
 
 int qbuf_append_str(qbuf_t *b, const char *s) {
+    if (b->err) return -1;
     return s ? qbuf_append(b, s, strlen(s)) : 0;
 }
 
 int qbuf_append_fmt(qbuf_t *b, const char *fmt, ...) {
+    if (b->err) return -1;
     va_list ap, ap2;
     va_start(ap, fmt);
     va_copy(ap2, ap);
     int n = vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
-    if (n < 0 || qbuf_reserve(b, (size_t)n) != 0) {
+    if (n < 0) {
+        va_end(ap2);
+        b->err = 1;
+        return -1;
+    }
+    if (qbuf_reserve(b, (size_t)n) != 0) {
         va_end(ap2);
         return -1;
     }
@@ -152,7 +179,7 @@ int qbuf_append_fmt(qbuf_t *b, const char *fmt, ...) {
 }
 
 int qbuf_append_json_str(qbuf_t *b, const char *s) {
-    if (qbuf_append(b, "\"", 1) != 0) return -1;
+    if (b->err || qbuf_append(b, "\"", 1) != 0) return -1;
     for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; ++p) {
         unsigned char c = *p;
         if (c == '"') { if (qbuf_append(b, "\\\"", 2) != 0) return -1; }
@@ -170,6 +197,7 @@ int qbuf_append_json_str(qbuf_t *b, const char *s) {
 
 int qbuf_append_url_enc(qbuf_t *b, const char *s) {
     static const char HEX[] = "0123456789ABCDEF";
+    if (b->err) return -1;
     for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; ++p) {
         unsigned char c = *p;
         if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
@@ -281,7 +309,36 @@ int qjson_int64(const qjson_val_t *obj, const char *key, int64_t *out) {
     return -1;
 }
 
-/* --- Public string & safety helpers ------------------------------------------- */
+/* --- Public path, string & safety helpers ------------------------------------- */
+
+quaderno_err_t quaderno_norm_remote_path(const char *path, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return QUADERNO_ERR_INVALID_ARG;
+    if (!path) return q_copy_cstr("Document", out, out_cap);
+
+    while (*path == '/') path++;
+    size_t len = strlen(path);
+    while (len > 0 && path[len - 1] == '/') len--;
+
+    if (len == 0 || (len == 1 && path[0] == '.'))
+        return q_copy_cstr("Document", out, out_cap);
+
+    int has_prefix = (len == 8 && memcmp(path, "Document", 8) == 0)
+                  || (len > 8 && memcmp(path, "Document/", 9) == 0);
+    size_t need = has_prefix ? len : (9u + len);
+    if (need >= out_cap) {
+        out[0] = '\0';
+        return QUADERNO_ERR_BUFFER_TOO_SMALL;
+    }
+    if (has_prefix) {
+        memcpy(out, path, len);
+        out[len] = '\0';
+    } else {
+        memcpy(out, "Document/", 9);
+        memcpy(out + 9, path, len);
+        out[9 + len] = '\0';
+    }
+    return QUADERNO_OK;
+}
 
 static int valid_utf8_no_ctrl(const uint8_t *s, size_t len) {
     size_t i = 0;
@@ -295,8 +352,8 @@ static int valid_utf8_no_ctrl(const uint8_t *s, size_t len) {
             uint8_t c1 = s[i + 1];
             if ((c1 & 0xC0u) != 0x80u) return 0;
             uint32_t cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(c1 & 0x3Fu);
-            if (cp < 0x80u) return 0; /* overlong */
-            if (cp >= 0x80u && cp <= 0x9Fu) return 0; /* C1 control */
+            if (cp < 0x80u) return 0;
+            if (cp >= 0x80u && cp <= 0x9Fu) return 0;
             i += 2;
         } else if ((c & 0xF0u) == 0xE0u) {
             if (i + 2 >= len) return 0;
@@ -320,42 +377,44 @@ static int valid_utf8_no_ctrl(const uint8_t *s, size_t len) {
     return 1;
 }
 
-int quaderno_decode_ssid(const char *raw, char *out, size_t out_cap) {
-    if (!raw || !out || out_cap == 0) return -1;
+quaderno_err_t quaderno_decode_ssid(const char *raw, char *out, size_t out_cap) {
+    if (!raw || !out || out_cap == 0) return QUADERNO_ERR_INVALID_ARG;
     size_t slen = strlen(raw);
-    if (slen == 0 || (slen % 4) != 0) {
-        q_strlcpy(out, raw, out_cap);
-        return 0;
-    }
-    /* Strict ASCII Base64 alphabet check (no whitespace) */
+    if (slen == 0 || (slen % 4) != 0)
+        return q_copy_cstr(raw, out, out_cap);
+
     for (size_t i = 0; i < slen; ++i) {
         unsigned char c = (unsigned char)raw[i];
         int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
               || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=';
-        if (!ok) {
-            q_strlcpy(out, raw, out_cap);
-            return 0;
-        }
+        if (!ok) return q_copy_cstr(raw, out, out_cap);
     }
+
     uint8_t *dec = NULL;
     size_t dec_len = 0;
     if (q_base64_decode(raw, &dec, &dec_len) != 0 || dec_len == 0) {
         free(dec);
-        q_strlcpy(out, raw, out_cap);
-        return 0;
+        return q_copy_cstr(raw, out, out_cap);
     }
     char *reenc = q_base64_encode(dec, dec_len);
     int canonical = (reenc && strcmp(reenc, raw) == 0 && valid_utf8_no_ctrl(dec, dec_len));
     free(reenc);
+
+    quaderno_err_t rc;
     if (canonical) {
-        size_t take = dec_len < out_cap - 1 ? dec_len : out_cap - 1;
-        memcpy(out, dec, take);
-        out[take] = '\0';
+        if (dec_len >= out_cap) {
+            out[0] = '\0';
+            rc = QUADERNO_ERR_BUFFER_TOO_SMALL;
+        } else {
+            memcpy(out, dec, dec_len);
+            out[dec_len] = '\0';
+            rc = QUADERNO_OK;
+        }
     } else {
-        q_strlcpy(out, raw, out_cap);
+        rc = q_copy_cstr(raw, out, out_cap);
     }
     free(dec);
-    return 0;
+    return rc;
 }
 
 int quaderno_safe_local_name(const char *name) {
@@ -368,7 +427,6 @@ int quaderno_safe_local_name(const char *name) {
 #if defined(_WIN32)
     if (strchr(name, ':') != NULL) return 0;
     if (name[len - 1] == ' ' || name[len - 1] == '.') return 0;
-    /* Trim trailing spaces/dots and extract stem before first '.' */
     size_t end = len;
     while (end > 0 && (name[end - 1] == ' ' || name[end - 1] == '.')) end--;
     size_t stem_len = 0;
@@ -391,14 +449,14 @@ int quaderno_safe_local_name(const char *name) {
     return 1;
 }
 
-int quaderno_sanitize_terminal(const char *text, char *out, size_t out_cap) {
-    if (!text || !out || out_cap == 0) return -1;
+quaderno_err_t quaderno_sanitize_terminal(const char *text, char *out, size_t out_cap) {
+    if (!text || !out || out_cap == 0) return QUADERNO_ERR_INVALID_ARG;
     qbuf_t b;
     qbuf_init(&b);
     const uint8_t *p = (const uint8_t *)text;
     size_t len = strlen(text);
     size_t i = 0;
-    while (i < len) {
+    while (i < len && !b.err) {
         uint8_t c = p[i];
         if (c == '\n' || c == '\t') {
             qbuf_append(&b, &c, 1);
@@ -414,7 +472,12 @@ int quaderno_sanitize_terminal(const char *text, char *out, size_t out_cap) {
             i += 1;
         }
     }
-    q_strlcpy(out, b.data ? b.data : "", out_cap);
+    if (b.err) {
+        qbuf_free(&b);
+        out[0] = '\0';
+        return QUADERNO_ERR_NOMEM;
+    }
+    quaderno_err_t rc = q_copy_cstr(b.data ? b.data : "", out, out_cap);
     qbuf_free(&b);
-    return 0;
+    return rc;
 }

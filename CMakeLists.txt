@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 cmake_minimum_required(VERSION 3.16)
-project(libquaderno VERSION 1.0.2 LANGUAGES C CXX)
+project(libquaderno VERSION 2.0.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -29,11 +29,17 @@ set(QUADERNO_CORE_SOURCES
     src/core/pairing.c
     src/core/credentials.c
     src/core/client.c
-    src/core/api.c
+    src/core/api_transfer.c
+    src/core/api_docs.c
+    src/core/api_viewer.c
+    src/core/api_system.c
     src/transport/transport_openssl.c
+    src/transport/mdns_discover.c
+    src/transport/mdns_platform.c
     src/transport/mdns_udp.c
     src/platform/discovery.c
     src/platform/paths.c
+    src/platform/usb_common.c
 )
 
 if(APPLE)
@@ -163,6 +169,7 @@ endif()
 if(QUADERNO_BUILD_CLI)
     add_executable(qd
         examples/quaderno_cli/main.cpp
+        examples/quaderno_cli/cli_core.cpp
         examples/quaderno_cli/cli_files.cpp
         examples/quaderno_cli/cli_device.cpp
     )
@@ -219,11 +226,10 @@ if(QUADERNO_BUILD_TESTS)
     if(QUADERNO_BUILD_CLI)
         add_executable(test_cli_put
             tests/test_cli_put.cpp
-            examples/quaderno_cli/main.cpp
+            examples/quaderno_cli/cli_core.cpp
             examples/quaderno_cli/cli_files.cpp
             examples/quaderno_cli/cli_device.cpp
         )
-        target_compile_definitions(test_cli_put PRIVATE QUADERNO_CLI_NO_MAIN)
         target_include_directories(test_cli_put PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/examples/quaderno_cli)
         target_link_libraries(test_cli_put PRIVATE quaderno OpenSSL::Crypto)
         target_compile_options(test_cli_put PRIVATE ${QUADERNO_WARN_FLAGS})
