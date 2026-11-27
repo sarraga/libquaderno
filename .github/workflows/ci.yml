@@ -40,14 +40,16 @@ jobs:
       - name: Verify exported symbol visibility (shared)
         if: matrix.linkage == 'shared'
         run: |
-          leaked=$(nm -D --defined-only build/libquaderno.so.1 \
+          set -euo pipefail
+          test -e build/libquaderno.so.2
+          leaked=$(nm -D --defined-only build/libquaderno.so.2 \
             | awk '$2 ~ /^[TDBR]$/ && $3 !~ /^quaderno_/ && $3 !~ /^(_init|_fini|__bss_start|_edata|_end)$/')
           if [ -n "$leaked" ]; then
             echo "Leaked non-quaderno symbols:"
             echo "$leaked"
             exit 1
           fi
-          count=$(nm -D --defined-only build/libquaderno.so.1 | awk '$2 == "T" && $3 ~ /^quaderno_/' | wc -l)
+          count=$(nm -D --defined-only build/libquaderno.so.2 | awk '$2 == "T" && $3 ~ /^quaderno_/' | wc -l)
           echo "Exported quaderno_* symbols: $count"
           test "$count" -ge 80
 
@@ -193,12 +195,17 @@ jobs:
           cmake --build build-shared
           ctest --test-dir build-shared --output-on-failure
 
-          leaked=$(nm -gU build-shared/libquaderno.1.dylib | awk '$2 ~ /^[TDBRS]$/ && $3 !~ /^_quaderno_/')
+          set -o pipefail
+          test -e build-shared/libquaderno.2.dylib
+          leaked=$(nm -gU build-shared/libquaderno.2.dylib | awk '$2 ~ /^[TDBRS]$/ && $3 !~ /^_quaderno_/')
           if [ -n "$leaked" ]; then
             echo "Leaked non-quaderno symbols:"
             echo "$leaked"
             exit 1
           fi
+          count=$(nm -gU build-shared/libquaderno.2.dylib | awk '$2 == "T" && $3 ~ /^_quaderno_/' | wc -l)
+          echo "Exported _quaderno_* symbols: $count"
+          test "$count" -ge 80
 
       - name: Build SwiftPM CQuaderno package
         run: |
