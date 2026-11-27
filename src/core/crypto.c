@@ -14,6 +14,7 @@
 #include <openssl/hmac.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
+#include <openssl/rsa.h>
 #include <openssl/x509.h>
 
 #include <stdio.h>
@@ -94,8 +95,22 @@ int q_base64_decode(const char *b64, uint8_t **out, size_t *out_len) {
     return 0;
 }
 
+static EVP_PKEY *generate_rsa_2048(void) {
+    EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+    if (!kctx) return NULL;
+    EVP_PKEY *pkey = NULL;
+    if (EVP_PKEY_keygen_init(kctx) <= 0
+        || EVP_PKEY_CTX_set_rsa_keygen_bits(kctx, 2048) <= 0
+        || EVP_PKEY_keygen(kctx, &pkey) <= 0) {
+        EVP_PKEY_free(pkey);
+        pkey = NULL;
+    }
+    EVP_PKEY_CTX_free(kctx);
+    return pkey;
+}
+
 int q_crypto_generate_keypair(char **priv_pem_out, char **pub_pem_out) {
-    EVP_PKEY *pkey = EVP_RSA_gen(2048);
+    EVP_PKEY *pkey = generate_rsa_2048();
     if (!pkey) return -1;
 
     /* Private key PEM */
