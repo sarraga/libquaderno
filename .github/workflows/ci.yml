@@ -263,9 +263,10 @@ jobs:
         uses: vmactions/openbsd-vm@v1
         with:
           release: '7.6'
-          prepare: pkg_add cmake ninja
           run: |
             set -e
+            export PATH="/usr/local/bin:$PATH"
+            pkg_add -I cmake ninja
             cmake -S . -B build-shared -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
               -DBUILD_SHARED_LIBS=ON \

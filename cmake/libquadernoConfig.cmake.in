@@ -2,6 +2,9 @@
 
 include(CMakeFindDependencyMacro)
 find_dependency(OpenSSL)
+if(UNIX AND NOT APPLE)
+    find_dependency(Threads)
+endif()
 @QUADERNO_CONFIG_YYJSON_DEP@
 
 include("${CMAKE_CURRENT_LIST_DIR}/libquadernoTargets.cmake")
