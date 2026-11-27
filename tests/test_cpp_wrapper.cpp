@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * test_cpp_wrapper.cpp — Offline C++17 RAII wrapper tests using a mock transport.
  */

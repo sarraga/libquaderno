@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * cli_files.cpp — File, folder, search, transfer, and incremental sync commands
  * for `qd`.

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * quaderno_transport.h — Pluggable low-level connectivity & discovery vtables.
  *

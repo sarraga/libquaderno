@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes to `libquaderno` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.0] - 2026-11-27
+
+### Added
+- **Core C11 Library (`quaderno.h`, `quaderno_transport.h`)**:
+  - Full Fujitsu QUADERNO / Sony DPT Web API v2.1 client covering authentication, 4-step Diffie-Hellman + PIN pairing, documents, folders, chunked streaming upload/download, search, annotations, custom attributes, viewer controls, note templates, Wi-Fi management, stylus buttons, CA/client certificates, firmware updates, screenshots, pastlog, and system controls.
+  - Native OS USB discovery and CDC-ACM → CDC-ECM/RNDIS mode switching for Linux (`sysfs` + `termios`), macOS (`IOKit` + `termios`), and Windows (`SetupAPI` + COM + `IP Helper`).
+  - Hardened Wi-Fi discovery with TLS-pinned `wifi_addr.dat` caching, macOS Bonjour (`<dns_sd.h>`), Linux Avahi (`posix_spawn` against absolute `/usr/bin/avahi-browse`), and LAN-pinned UDP multicast mDNS (`_dp_fujitsu._tcp.local`).
+  - Pluggable `quaderno_transport_t` and `quaderno_discovery_t` vtables with built-in OpenSSL 3 TLS 1.2+ transport and constant-time X.509 DER certificate pinning.
+  - Symbol visibility annotations (`QUADERNO_API`) and hidden internal symbols (`-fvisibility=hidden`, `SOVERSION 1`).
+- **Header-Only C++17 Wrapper (`quaderno.hpp`)**:
+  - RAII `quaderno::Device`, typed exception hierarchy, scope-guarded cleanup, and callback exception safety across the C ABI boundary.
+- **Native CLI Client (`qd`)**:
+  - Full-featured C++17 CLI mirroring Python `quaderno` 1.0.0 (`pair`, `addr`, `ping`, `info`, `ls`, `get`, `put`, `rm`, `mkdir`, `mv`, `cp`, `replace`, `annotations`, `search`, `sync`, `open`, `viewing`, `marks`, `screenshot`, `pastlog`, `config`, `time`, `templates`, `wifi`, `power`, `firmware`, `pen-buttons`, `certs`).
+  - Live remote path tab completion (`qd __complete`) with zsh (`completions/_qd`) and bash (`completions/qd.bash`) scripts, plus `qd(1)` man page (`docs/qd.1`).
+  - Timestamped `-v` / `--verbose` connection and HTTP diagnostics on `stderr`, `mkstemp` atomic writes, and O(1)-RAM streaming downloads.
+- **Packaging, Security & Documentation**:
+  - CMake `GNUInstallDirs`, `DESTDIR`, `pkg-config` (`libquaderno.pc`), CMake package config (`libquadernoConfig.cmake`), opt-in `QUADERNO_WERROR`, configurable `QUADERNO_CLI_NAME`, and optional system `yyjson` linkage (`QUADERNO_USE_SYSTEM_YYJSON`).
+  - Declarative Linux udev rules (`contrib/linux/60-quaderno.rules`) plus NetworkManager (`quaderno.nmconnection`) and `systemd-networkd` (`99-quaderno.network`) profiles disabling IPv4 and IPv6 Router Advertisements.
+  - Security hardening: atomic `0700`/`0600` credential storage, `OPENSSL_cleanse` on keys/cookies/passphrases, SSRF IP filtering, DNS compression-loop bounds, CRLF rejection, terminal escape sanitization, and Linux `MSG_NOSIGNAL` TLS `BIO_METHOD`.
+  - Developer Guide (`docs/developer-guide.md`), Full API Reference (`docs/api-reference.md`), Swift Developer Guide (`docs/swift-guide.md`), SwiftPM `CQuaderno` (`Package.swift`), and GitHub Actions CI across Linux (GCC, Clang ASan/UBSan, system `libyyjson`), macOS, and Windows MSVC.
+  - Companion macOS Finder FileProvider app extracted to [sarraga/QuadernoDrive](https://github.com/sarraga/QuadernoDrive).

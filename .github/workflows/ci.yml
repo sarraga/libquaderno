@@ -27,6 +27,7 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DQUADERNO_WERROR=ON \
             -DBUILD_SHARED_LIBS=${{ matrix.linkage == 'shared' && 'ON' || 'OFF' }} \
             -DQUADERNO_INSTALL_UDEV_RULES=ON
 
@@ -138,6 +139,7 @@ jobs:
         run: |
           cmake -S . -B build-asan -G Ninja \
             -DCMAKE_BUILD_TYPE=Debug \
+            -DQUADERNO_WERROR=ON \
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -Wdocumentation" \
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
@@ -157,6 +159,7 @@ jobs:
         run: |
           cmake -S . -B build-sys -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DQUADERNO_WERROR=ON \
             -DBUILD_SHARED_LIBS=ON \
             -DQUADERNO_USE_SYSTEM_YYJSON=ON
           cmake --build build-sys
@@ -176,6 +179,7 @@ jobs:
           OPENSSL_ROOT=$(brew --prefix openssl@3)
           cmake -S . -B build-static \
             -DCMAKE_BUILD_TYPE=Release \
+            -DQUADERNO_WERROR=ON \
             -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT"
           cmake --build build-static
           ctest --test-dir build-static --output-on-failure
@@ -183,6 +187,7 @@ jobs:
 
           cmake -S . -B build-shared \
             -DCMAKE_BUILD_TYPE=Release \
+            -DQUADERNO_WERROR=ON \
             -DBUILD_SHARED_LIBS=ON \
             -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT"
           cmake --build build-shared

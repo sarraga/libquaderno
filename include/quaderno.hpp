@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * quaderno.hpp — Optional header-only C++17 RAII wrapper over libquaderno (quaderno.h).
  *

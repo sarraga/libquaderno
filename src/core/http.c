@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * http.c — Portable HTTP/1.1 client layered directly over quaderno_transport_t.
  *

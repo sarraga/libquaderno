@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * api.c — All QUADERNO Web API v2.1 endpoints (documents, folders, search,
  * streaming transfer, annotations, attributes, viewer, note templates,

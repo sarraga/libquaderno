@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * transport_openssl.c — Default quaderno_transport_t using OpenSSL over TCP
  * (POSIX sockets on Linux/macOS, Winsock2 on Windows).

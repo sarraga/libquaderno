@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * quaderno.h — Public C11 ABI for the Fujitsu QUADERNO (Sony DPT) Web API v2.1.
  *

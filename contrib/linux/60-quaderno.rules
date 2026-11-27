@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Fujitsu QUADERNO (USB VID 04c5) udev rules for libquaderno / qd.
 # Strictly declarative (no root shell commands): link activation and safe
 # IPv6-link-local-only / RA-disabled policy are handled by NetworkManager

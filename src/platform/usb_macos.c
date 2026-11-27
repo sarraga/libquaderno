@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * usb_macos.c — macOS USB discovery & CDC-ACM -> CDC-ECM mode switching via
  * IOKit (IOUSBHostDevice) and POSIX termios (/dev/cu.usbmodem*).

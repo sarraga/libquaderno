@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * crypto.c — OpenSSL 3 cryptography for QUADERNO login, pairing, and cert pinning.
  *

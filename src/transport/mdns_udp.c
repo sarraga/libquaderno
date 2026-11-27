@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * mdns_udp.c — Hardened Wi-Fi mDNS / DNS-SD discovery for `_dp_fujitsu._tcp.local`.
  *

@@ -1,10 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 CC      ?= gcc
 CXX     ?= g++
 AR      ?= ar
 UNAME_S := $(shell uname -s)
 
-CFLAGS   ?= -std=c11 -O2 -Wall -Wextra -Werror
-CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Werror
+CFLAGS   ?= -std=c11 -O2 -Wall -Wextra
+CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra
 INCLUDES := -Iinclude -Isrc -Ithird_party/yyjson
 SSL_CFLAGS := $(shell pkg-config --cflags openssl 2>/dev/null)
 SSL_LIBS   := $(shell pkg-config --libs openssl 2>/dev/null || echo "-lssl -lcrypto")

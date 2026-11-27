@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * test_libquaderno.c — Comprehensive offline C11 test suite for libquaderno.
  *

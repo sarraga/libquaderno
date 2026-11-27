@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # bash completion for qd (libquaderno CLI): subcommands, options, local files,
 # and live device paths via `qd __complete`.
 #

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * cli_common.hpp — Shared utilities, path/pattern resolution, TTY helpers, and
  * command signatures for the example `qd` CLI tool.

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * cli_device.cpp — Device info, viewer, settings, templates, Wi-Fi, pen buttons,
  * certificates, firmware, power, discovery (`addr`), and pairing (`pair`) commands.

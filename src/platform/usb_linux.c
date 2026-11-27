@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * usb_linux.c — Linux USB discovery and CDC-ACM -> CDC-ECM mode switching via
  * sysfs (/sys/bus/usb/devices) and POSIX termios (/dev/ttyACM*).

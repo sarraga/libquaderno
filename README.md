@@ -251,5 +251,5 @@ Credentials (`deviceid.dat`, `privatekey.dat`, `publickey.dat`, `devicecert.bin`
 
 ## License
 
-`libquaderno` is licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE).  
+`libquaderno` is licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`) — see [LICENSE](LICENSE).  
 Vendored `yyjson` in `third_party/yyjson/` is MIT-licensed ([`third_party/yyjson/LICENSE`](third_party/yyjson/LICENSE)).

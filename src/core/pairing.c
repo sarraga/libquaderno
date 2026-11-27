@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * pairing.c — 4-step Diffie-Hellman + PIN pairing protocol over HTTP port 8080.
  */

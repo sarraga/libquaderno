@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * main.cpp — Entry point, common helper implementations, and command dispatcher
  * for the `qd` example client (mirrors Python `quaderno` 1.0.0 CLI).

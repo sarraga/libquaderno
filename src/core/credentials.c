@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * credentials.c — Load and save QUADERNO pairing credentials (compatible with
  * the Python quaderno CLI's ~/.config/quaderno directory layout).

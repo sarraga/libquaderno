@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * usb_win32.c — Windows USB discovery and CDC-ACM -> RNDIS mode switching via
  * SetupAPI, Win32 COM port I/O, and IP Helper (GetAdaptersAddresses).

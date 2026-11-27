@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # NetworkManager connection profile for Fujitsu QUADERNO USB Ethernet (quaderno*).
 # Optional: prevents NetworkManager from waiting for DHCPv4 (the device has no
 # DHCPv4 server and communicates exclusively over IPv6 link-local on USB).

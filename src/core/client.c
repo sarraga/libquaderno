@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * client.c — Session handle lifecycle, authentication, pre-auth info, and cleanup.
  */

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * paths.c — Cross-platform config directories, secure file I/O, and sleep.
  */

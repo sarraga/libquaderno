@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * json.c — Dynamic byte buffer, string/URL utilities, and yyjson-backed JSON DOM.
  *

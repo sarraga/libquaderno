@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * discovery.c — Serial-to-IPv6 derivation, Wi-Fi IP validation, and unified
  * discovery dispatch (USB + cached Wi-Fi + Bonjour/Avahi/mDNS).
