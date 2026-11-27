@@ -67,9 +67,13 @@ tests/test_libquaderno: tests/test_libquaderno.c $(LIB)
 tests/test_cpp_wrapper: tests/test_cpp_wrapper.cpp $(LIB)
 	$(CXX) $(CXXFLAGS) $(SSL_CFLAGS) $(INCLUDES) $< $(LIB) $(SSL_LIBS) $(PLATFORM_LIBS) -o $@
 
-test: tests/test_libquaderno tests/test_cpp_wrapper
+tests/test_cli_put: tests/test_cli_put.cpp $(CLI_SRCS) $(LIB)
+	$(CXX) $(CXXFLAGS) -DQUADERNO_CLI_NO_MAIN $(SSL_CFLAGS) $(INCLUDES) -Iexamples/quaderno_cli tests/test_cli_put.cpp $(CLI_SRCS) $(LIB) $(SSL_LIBS) $(PLATFORM_LIBS) -o $@
+
+test: tests/test_libquaderno tests/test_cpp_wrapper tests/test_cli_put
 	./tests/test_libquaderno
 	./tests/test_cpp_wrapper
+	./tests/test_cli_put
 
 clean:
-	rm -f $(OBJS) $(LIB) qd tests/test_libquaderno tests/test_cpp_wrapper
+	rm -f $(OBJS) $(LIB) qd tests/test_libquaderno tests/test_cpp_wrapper tests/test_cli_put

@@ -60,8 +60,9 @@ $ qd ls -l
 ### Upload, download, search, and mirror folders
 
 ```bash
-# Upload a PDF into a folder (creates missing folders automatically)
+# Upload a PDF into an existing folder (or pass the destination folder as the last argument)
 qd put -d Books/Papers article.pdf
+qd put article.pdf Books/Papers
 
 # Upload an entire local directory of PDFs
 qd put -r -d Books ~/Papers

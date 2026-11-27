@@ -1,4 +1,4 @@
-.TH QD 1 "2026-11-27" "libquaderno 1.0.1" "User Commands"
+.TH QD 1 "2026-11-27" "libquaderno 1.0.2" "User Commands"
 .SH NAME
 qd \- command-line client for Fujitsu QUADERNO (Sony DPT) e-paper tablets
 .SH SYNOPSIS
@@ -65,10 +65,20 @@ to interpret patterns as regular expressions.
 Download one or more documents (or folders with
 .BR \-r ).
 .TP
-.BR put " [" \-r "] [" \-d " \fIDEST\fR] " \fIFILE\fR...
+.BR put " [" \-r "] [" \-d " \fIDEST\fR] " \fIFILE\fR... " [" \fIDEST_FOLDER\fR ]
 Upload local PDF files (or directory trees with
 .BR \-r )
 to the device.
+The remote destination can be given via
+.B \-d
+(an existing folder, or a new filename ending in
+.IR .pdf )
+or as a trailing existing remote folder argument when
+.B \-d
+is omitted.
+Existing remote files are never overwritten (use
+.B replace
+instead).
 .TP
 .BR mkdir " [" \-p "] " \fIPATH\fR...
 Create remote folders (creating missing parents with

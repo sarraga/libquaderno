@@ -158,7 +158,7 @@ static int usb_win32_discover(void *ctx, const char *serial_hint,
 
     int budget = switched
         ? (timeout_ms > 0 ? timeout_ms : 15000)
-        : ((timeout_ms > 0 && timeout_ms < 3000) ? timeout_ms : 3000);
+        : ((timeout_ms > 0 && timeout_ms < 5000) ? timeout_ms : 5000);
     int64_t deadline = q_now_ms() + budget;
     int64_t next_switch = q_now_ms() + 3000;
     while (q_now_ms() < deadline) {

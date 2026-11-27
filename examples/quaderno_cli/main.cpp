@@ -704,6 +704,7 @@ std::vector<uint8_t> read_file_bytes(const fs::path &path) {
 
 /* --- Top-level usage & dispatch ---------------------------------------------- */
 
+#ifndef QUADERNO_CLI_NO_MAIN
 static void print_usage(std::ostream &os) {
     os << "Usage: qd [GLOBAL OPTIONS] COMMAND [ARGS...]\n"
           "\n"
@@ -721,7 +722,7 @@ static void print_usage(std::ostream &os) {
           "File & sync commands:\n"
           "  ls [PATH] [-l] [-R] [-E]                   List a folder or pattern matches\n"
           "  get REMOTE... [-o OUT] [-r] [-E]           Download documents (or folders with -r)\n"
-          "  put LOCAL... [-d DEST] [-r]                Upload PDFs (or directories with -r)\n"
+          "  put LOCAL... [-d DEST] [-r]                Upload PDFs (or directories with -r; trailing remote folder also accepted)\n"
           "  rm REMOTE... [-r] [-y] [-E]                Delete documents or folders\n"
           "  mkdir REMOTE... [-p]                       Create remote folders\n"
           "  mv SRC... DST [-E]                         Move or rename documents/folders\n"
@@ -899,3 +900,4 @@ int main(int argc, char **argv) {
         return EXIT_ERROR;
     }
 }
+#endif /* QUADERNO_CLI_NO_MAIN */

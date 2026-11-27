@@ -370,7 +370,7 @@ static int usb_linux_discover(void *ctx, const char *serial_hint,
 
     int answer_budget = switched
         ? switch_budget
-        : ((timeout_ms > 0 && timeout_ms < 3000) ? timeout_ms : 3000);
+        : ((timeout_ms > 0 && timeout_ms < 5000) ? timeout_ms : 5000);
     return wait_linux_network_ready(dev.serial, ip, switched, answer_budget,
                                     addr_out, addr_cap, err_out, err_cap);
 }

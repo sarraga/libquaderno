@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 cmake_minimum_required(VERSION 3.16)
-project(libquaderno VERSION 1.0.1 LANGUAGES C CXX)
+project(libquaderno VERSION 1.0.2 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -215,6 +215,23 @@ if(QUADERNO_BUILD_TESTS)
         target_compile_definitions(test_cpp_wrapper PRIVATE _CRT_SECURE_NO_WARNINGS)
     endif()
     add_test(NAME test_cpp_wrapper COMMAND test_cpp_wrapper)
+
+    if(QUADERNO_BUILD_CLI)
+        add_executable(test_cli_put
+            tests/test_cli_put.cpp
+            examples/quaderno_cli/main.cpp
+            examples/quaderno_cli/cli_files.cpp
+            examples/quaderno_cli/cli_device.cpp
+        )
+        target_compile_definitions(test_cli_put PRIVATE QUADERNO_CLI_NO_MAIN)
+        target_include_directories(test_cli_put PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/examples/quaderno_cli)
+        target_link_libraries(test_cli_put PRIVATE quaderno OpenSSL::Crypto)
+        target_compile_options(test_cli_put PRIVATE ${QUADERNO_WARN_FLAGS})
+        if(MSVC)
+            target_compile_definitions(test_cli_put PRIVATE _CRT_SECURE_NO_WARNINGS)
+        endif()
+        add_test(NAME test_cli_put COMMAND test_cli_put)
+    endif()
 endif()
 
 # --- Install & packaging rules -------------------------------------------------

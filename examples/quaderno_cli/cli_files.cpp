@@ -136,73 +136,281 @@ int cmd_get(quaderno::Device &dev, const CmdArgs &args) {
 
 /* --- put --------------------------------------------------------------------- */
 
+static std::string to_lower_ascii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+static std::string local_basename(const fs::path &p) {
+    fs::path norm = p.lexically_normal();
+    std::string name = norm.filename().string();
+    if (name.empty() || name == ".") name = norm.parent_path().filename().string();
+    if (name.empty() || name == "." || name == "..") {
+        std::error_code ec;
+        fs::path canon = fs::weakly_canonical(p, ec);
+        if (!ec) name = canon.filename().string();
+    }
+    return name;
+}
+
+static std::set<std::string> list_existing_names(quaderno::Device &dev, const std::string &folder_id) {
+    std::set<std::string> names;
+    for (const auto &e : dev.list_folder(folder_id, true)) {
+        names.insert(e.name);
+    }
+    return names;
+}
+
+static std::string format_missing_folder_error(quaderno::Device &dev,
+                                               const std::string &norm_target,
+                                               bool allow_pdf_hint) {
+    auto [parent, leaf] = split_remote_path(norm_target);
+    (void)parent;
+    std::string leaf_lc = to_lower_ascii(leaf);
+
+    std::vector<std::string> hits;
+    try {
+        for (const auto &e : dev.walk("root", true)) {
+            if (!e.is_folder()) continue;
+            if (to_lower_ascii(e.name) == leaf_lc) {
+                std::string rel = e.relpath();
+                if (!rel.empty()) hits.push_back(rel);
+                if (hits.size() >= 5) break;
+            }
+        }
+    } catch (...) {
+        /* Best-effort suggestion only */
+    }
+
+    std::string rel_target = norm_target;
+    if (rel_target.rfind("Document/", 0) == 0) rel_target = rel_target.substr(9);
+
+    std::string msg = "no folder '" + norm_target + "' on the device; create it with 'qd mkdir -p "
+                    + rel_target + "'";
+    if (allow_pdf_hint) msg += ", or give a new filename ending in .pdf";
+    if (!hits.empty()) {
+        msg += "\ndid you mean: ";
+        for (size_t i = 0; i < hits.size(); ++i) {
+            if (i > 0) msg += ", ";
+            msg += "'" + hits[i] + "'";
+        }
+    }
+    return msg;
+}
+
+static bool upload_one_pdf(quaderno::Device &dev, const quaderno::Entry &folder,
+                           const std::string &remote_name, const fs::path &local_path,
+                           std::set<std::string> &existing_names, bool skip_on_exists) {
+    std::string remote_path = folder.path + "/" + remote_name;
+    if (existing_names.count(remote_name) > 0) {
+        if (skip_on_exists) {
+            std::cerr << tty_safe("skip " + remote_path + ": already exists", true) << "\n";
+            return true;
+        }
+        std::cerr << tty_safe("put: " + remote_path
+                              + " already exists on the device (use 'qd replace' to overwrite)", true)
+                  << "\n";
+        return false;
+    }
+
+    vlog("uploading " + local_path.string() + " -> " + remote_path);
+    try {
+        dev.upload_file(folder.id, remote_name, local_path.string());
+    } catch (const quaderno::Error &e) {
+        if (e.http_status == 400 && e.device_code == "40007") {
+            existing_names.insert(remote_name);
+            if (skip_on_exists) {
+                std::cerr << tty_safe("skip " + remote_path + ": already exists", true) << "\n";
+                return true;
+            }
+            std::cerr << tty_safe("put: " + remote_path
+                                  + " already exists on the device (use 'qd replace' to overwrite)", true)
+                      << "\n";
+            return false;
+        }
+        throw;
+    }
+    existing_names.insert(remote_name);
+    std::cout << tty_safe("uploaded " + remote_path) << "\n";
+    return true;
+}
+
 static void upload_local_dir(quaderno::Device &dev, const fs::path &local_dir,
                              const std::string &remote_dir, int &failures) {
     quaderno::Entry target = ensure_remote_folder(dev, remote_dir, true);
+    std::set<std::string> existing_names = list_existing_names(dev, target.id);
+
+    std::vector<fs::directory_entry> entries;
     for (const auto &item : fs::directory_iterator(local_dir)) {
         std::string name = item.path().filename().string();
         if (name.empty() || name[0] == '.') continue;
+        entries.push_back(item);
+    }
+    std::sort(entries.begin(), entries.end(),
+              [](const fs::directory_entry &a, const fs::directory_entry &b) {
+                  return a.path().filename().string() < b.path().filename().string();
+              });
+
+    for (const auto &item : entries) {
+        std::string name = item.path().filename().string();
         if (item.is_directory()) {
             upload_local_dir(dev, item.path(), target.path + "/" + name, failures);
         } else if (item.is_regular_file() && has_pdf_ext(item.path())) {
-            vlog("uploading " + item.path().string() + " -> " + target.path + "/" + name);
-            dev.upload_file(target.id, name, item.path().string());
-            std::cout << tty_safe("uploaded " + target.path + "/" + name) << "\n";
+            if (!upload_one_pdf(dev, target, name, item.path(), existing_names, true)) {
+                failures++;
+            }
         }
     }
 }
 
 int cmd_put(quaderno::Device &dev, const CmdArgs &args) {
     bool recursive = false;
+    bool dest_explicit = false;
     std::string dest = "Document";
     std::vector<std::string> locals;
 
     for (size_t i = 0; i < args.size(); ++i) {
         const auto &a = args[i];
-        if (a == "-r" || a == "--recursive") recursive = true;
-        else if ((a == "-d" || a == "--dest") && i + 1 < args.size()) dest = args[++i];
-        else if (!a.empty() && a[0] == '-') throw UsageError("put: unknown option " + a);
-        else locals.push_back(a);
+        if (a == "-r" || a == "--recursive") {
+            recursive = true;
+        } else if (a == "-d" || a == "--dest") {
+            if (i + 1 >= args.size()) {
+                throw UsageError("put: " + a + " requires a destination path");
+            }
+            dest = args[++i];
+            dest_explicit = true;
+        } else if (!a.empty() && a[0] == '-') {
+            throw UsageError("put: unknown option " + a);
+        } else {
+            locals.push_back(a);
+        }
     }
     if (locals.empty()) throw UsageError("put: at least one local file/directory is required");
 
-    int failures = 0;
-    std::string norm_dest = norm_remote_path(dest);
-    bool dest_is_new_pdf = (locals.size() == 1 && has_pdf_ext(fs::path(norm_dest)));
+    /* If -d was omitted and the final positional argument does not exist locally
+     * and does not look like a PDF filename, check whether it names a remote folder
+     * (supporting `qd put file.pdf Books/Sailing` and catching typos before uploading). */
+    std::optional<quaderno::Entry> resolved_dest;
+    bool dest_resolved = false;
+    if (!dest_explicit && locals.size() >= 2) {
+        const std::string &last = locals.back();
+        fs::path last_path(last);
+        std::error_code ec;
+        if (!fs::exists(last_path, ec) && !has_pdf_ext(last_path)) {
+            std::string norm_cand = norm_remote_path(last);
+            auto remote_cand = dev.try_resolve(norm_cand, true);
+            if (remote_cand && remote_cand->is_folder()) {
+                vlog("using trailing remote folder '" + norm_cand + "' as destination");
+                dest = last;
+                resolved_dest = std::move(remote_cand);
+                dest_resolved = true;
+                locals.pop_back();
+            } else if (remote_cand && !remote_cand->is_folder()) {
+                std::cerr << tty_safe("put: " + norm_cand
+                                      + " exists on the device and is not a folder", true) << "\n";
+                return EXIT_ERROR;
+            } else {
+                std::string msg = "put: '" + last
+                                + "' is neither a local file nor an existing device folder\n  "
+                                + format_missing_folder_error(dev, norm_cand, false)
+                                + "\n  (tip: pass '-d FOLDER' to specify a remote destination folder)";
+                std::cerr << tty_safe(msg, true) << "\n";
+                return EXIT_ERROR;
+            }
+        }
+    }
 
+    /* Validate all local paths upfront so a missing/invalid argument never causes
+     * earlier files to be silently uploaded into the wrong folder. */
+    for (size_t i = 0; i < locals.size(); ++i) {
+        const std::string &loc = locals[i];
+        fs::path p(loc);
+        std::error_code ec;
+        bool is_last_trailing = (!dest_explicit && locals.size() >= 2 && i + 1 == locals.size());
+        if (!fs::exists(p, ec)) {
+            std::string msg = "put: local file not found: " + loc;
+            if (is_last_trailing && has_pdf_ext(p)) {
+                msg += " (to upload under a new remote name, pass -d " + loc + ")";
+            }
+            std::cerr << tty_safe(msg, true) << "\n";
+            return EXIT_ERROR;
+        }
+        if (fs::is_directory(p, ec)) {
+            if (!recursive) {
+                std::string msg = "put: '" + loc + "' is a local directory (pass -r to upload directories";
+                if (is_last_trailing) {
+                    msg += ", or -d " + loc + " to upload into remote folder " + loc;
+                }
+                msg += ")";
+                std::cerr << tty_safe(msg, true) << "\n";
+                return EXIT_ERROR;
+            }
+        } else if (!fs::is_regular_file(p, ec)) {
+            std::cerr << tty_safe("put: not a regular file: " + loc, true) << "\n";
+            return EXIT_ERROR;
+        } else if (!has_pdf_ext(p)) {
+            std::cerr << tty_safe("put: rejecting non-PDF file: " + loc, true) << "\n";
+            return EXIT_ERROR;
+        }
+    }
+
+    std::string norm_dest = norm_remote_path(dest);
+    if (!dest_resolved) {
+        resolved_dest = dev.try_resolve(norm_dest, true);
+    }
+
+    if (resolved_dest && !resolved_dest->is_folder()) {
+        std::cerr << tty_safe("put: " + norm_dest
+                              + " already exists on the device (use 'qd replace' to overwrite)", true)
+                  << "\n";
+        return EXIT_ERROR;
+    }
+
+    int failures = 0;
+
+    if (!resolved_dest) {
+        if (locals.size() == 1) {
+            fs::path p(locals[0]);
+            std::error_code ec;
+            if (fs::is_directory(p, ec)) {
+                upload_local_dir(dev, p, norm_dest, failures);
+                return failures > 0 ? EXIT_ERROR : EXIT_OK;
+            }
+            if (has_pdf_ext(fs::path(norm_dest))) {
+                auto [parent_path, new_name] = split_remote_path(norm_dest);
+                auto parent_entry = dev.try_resolve(parent_path, true);
+                if (!parent_entry || !parent_entry->is_folder()) {
+                    std::cerr << tty_safe("put: " + format_missing_folder_error(dev, parent_path, false),
+                                          true) << "\n";
+                    return EXIT_ERROR;
+                }
+                std::set<std::string> existing_names = list_existing_names(dev, parent_entry->id);
+                if (!upload_one_pdf(dev, *parent_entry, new_name, p, existing_names, false)) {
+                    failures++;
+                }
+                return failures > 0 ? EXIT_ERROR : EXIT_OK;
+            }
+        }
+        std::cerr << tty_safe("put: " + format_missing_folder_error(dev, norm_dest, locals.size() == 1),
+                              true) << "\n";
+        return EXIT_ERROR;
+    }
+
+    /* Destination is an existing remote folder. */
+    std::set<std::string> existing_names = list_existing_names(dev, resolved_dest->id);
     for (const auto &loc : locals) {
         fs::path p(loc);
-        if (!fs::exists(p)) {
-            std::cerr << "put: not found: " << loc << "\n";
-            failures++;
-            continue;
-        }
-        if (fs::is_directory(p)) {
-            if (!recursive) {
-                std::cerr << "put: skipping directory " << loc << " (use -r)\n";
-                failures++;
-                continue;
-            }
-            std::string sub = norm_dest + "/" + p.filename().string();
+        std::error_code ec;
+        if (fs::is_directory(p, ec)) {
+            std::string base = local_basename(p);
+            std::string sub = base.empty() ? resolved_dest->path : (resolved_dest->path + "/" + base);
             upload_local_dir(dev, p, sub, failures);
-            continue;
+        } else {
+            if (!upload_one_pdf(dev, *resolved_dest, p.filename().string(), p, existing_names, false)) {
+                failures++;
+            }
         }
-        if (!has_pdf_ext(p)) {
-            std::cerr << "put: rejecting non-PDF file: " << loc << "\n";
-            failures++;
-            continue;
-        }
-        std::string folder_path = norm_dest;
-        std::string remote_name = p.filename().string();
-        if (dest_is_new_pdf) {
-            auto [parent, base] = split_remote_path(norm_dest);
-            folder_path = parent;
-            remote_name = base;
-        }
-        quaderno::Entry folder = ensure_remote_folder(dev, folder_path, true);
-        vlog("uploading " + p.string() + " -> " + folder.path + "/" + remote_name);
-        dev.upload_file(folder.id, remote_name, p.string());
-        std::cout << tty_safe("uploaded " + folder.path + "/" + remote_name) << "\n";
     }
     return failures > 0 ? EXIT_ERROR : EXIT_OK;
 }

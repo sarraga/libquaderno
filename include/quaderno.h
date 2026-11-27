@@ -31,7 +31,7 @@
 extern "C" {
 #endif
 
-#define LIBQUADERNO_VERSION "1.0.1"
+#define LIBQUADERNO_VERSION "1.0.2"
 
 /* --- Error codes --------------------------------------------------------------- */
 

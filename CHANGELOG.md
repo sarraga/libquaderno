@@ -5,6 +5,18 @@ All notable changes to `libquaderno` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-11-27
+
+### Fixed
+- **`qd put` validation, destination handling, and duplicate errors**:
+  - Validate all local source arguments before uploading anything so a mistyped argument never uploads earlier files into `Document/`.
+  - Accept a trailing existing remote folder argument when `-d` / `--dest` is omitted (e.g., `qd put book.pdf Books/Sailing`), and fail upfront with `did you mean:` folder suggestions when a non-existent destination is passed instead of silently creating typo folders.
+  - Pre-check existing files (and translate firmware error `40007`) into a clear `already exists on the device (use 'qd replace' to overwrite)` message, while gracefully skipping existing files during recursive (`-r`) directory uploads.
+  - Handle trailing slashes cleanly on local directory uploads (`qd put -r dir/`).
+- **USB wake window (`usb_macos.c`, `usb_linux.c`, `usb_bsd.c`, `usb_win32.c`)**:
+  - Increase the wait budget for devices already enumerated in USB Ethernet mode (`PID 0x1657`) from 3 s to 5 s so freshly woken tablets finish bringing up their link on the first attempt.
+- **macOS shared installs**: set `INSTALL_RPATH` (`@loader_path/../lib`) on `qd` so shared-library installations resolve `libquaderno.1.dylib` out of the box.
+
 ## [1.0.1] - 2026-11-27
 
 ### Added

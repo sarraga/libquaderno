@@ -333,7 +333,7 @@ static int usb_bsd_discover(void *ctx, const char *serial_hint,
         }
     }
 
-    int answer_budget = switched ? budget : ((timeout_ms > 0 && timeout_ms < 3000) ? timeout_ms : 3000);
+    int answer_budget = switched ? budget : ((timeout_ms > 0 && timeout_ms < 5000) ? timeout_ms : 5000);
     int64_t deadline = q_now_ms() + answer_budget;
     int seen = !switched;
     while (1) {
