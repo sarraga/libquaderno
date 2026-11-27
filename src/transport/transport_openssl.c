@@ -178,6 +178,9 @@ static qsock_t dial_tcp(const char *host, uint16_t port, int timeout_ms) {
 }
 
 #if defined(MSG_NOSIGNAL) && !defined(SO_NOSIGPIPE) && !defined(_WIN32)
+#  ifndef BIO_FLAGS_IN_EOF
+#    define BIO_FLAGS_IN_EOF 0x800
+#  endif
 static pthread_once_t g_nosigpipe_bio_once = PTHREAD_ONCE_INIT;
 static BIO_METHOD *g_nosigpipe_bio_meth = NULL;
 
