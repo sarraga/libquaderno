@@ -65,8 +65,8 @@ jobs:
           test -f stage/usr/share/doc/libquaderno/examples/99-quaderno.network
 
           # Verify pkg-config consumer build
-          PC_DIR=$(dirname "$(find stage/usr -name libquaderno.pc | head -n1)")
-          LIB_DIR=$(dirname "$(find stage/usr -name 'libquaderno.*' | head -n1)")
+          PC_DIR=$(dirname "$(find "$PWD/stage/usr" -name libquaderno.pc | head -n1)")
+          LIB_DIR=$(dirname "$(find "$PWD/stage/usr" \( -name 'libquaderno.so*' -o -name 'libquaderno.a' \) | head -n1)")
           export PKG_CONFIG_PATH="$PC_DIR"
           PC_FLAGS=$(pkg-config --define-variable=prefix="$PWD/stage/usr" --cflags libquaderno)
           if [ "${{ matrix.linkage }}" = "shared" ]; then
