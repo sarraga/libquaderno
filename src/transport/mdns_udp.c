@@ -32,6 +32,7 @@
 #  define MSOCK_BAD INVALID_SOCKET
 #  define msock_close(s) closesocket(s)
 #else
+#  include <sys/types.h>
 #  include <arpa/inet.h>
 #  include <errno.h>
 #  include <fcntl.h>

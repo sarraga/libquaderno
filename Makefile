@@ -15,9 +15,13 @@ PLATFORM_LIBS :=
 ifeq ($(UNAME_S),Darwin)
     USB_SRC := src/platform/usb_macos.c
     PLATFORM_LIBS += -framework IOKit -framework CoreFoundation
-else
+else ifeq ($(UNAME_S),Linux)
     USB_SRC := src/platform/usb_linux.c
     PLATFORM_CFLAGS += -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE
+    PLATFORM_LIBS += -lpthread
+else
+    USB_SRC := src/platform/usb_bsd.c
+    PLATFORM_LIBS += -lpthread
 endif
 
 SRCS := \

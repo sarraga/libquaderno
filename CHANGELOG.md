@@ -5,6 +5,18 @@ All notable changes to `libquaderno` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-11-27
+
+### Added
+- **Native FreeBSD & OpenBSD support (`src/platform/usb_bsd.c`, `contrib/freebsd/quaderno.conf`)**:
+  - FreeBSD USB discovery and CDC-ACM → CDC-ECM mode switching via base `sysctl` (`dev.umodem`, `dev.cdce`, `dev.ue`) plus example `devd(8)` configuration (`contrib/freebsd/quaderno.conf`).
+  - OpenBSD USB discovery and mode switching via base `/dev/usb*` (`USB_DEVICEINFO`) and `cdce*` fallback for non-`wheel` users.
+  - FreeBSD and OpenBSD (LibreSSL) build & test jobs in GitHub Actions CI.
+
+### Fixed
+- Gate `_POSIX_C_SOURCE=200809L` / `_DEFAULT_SOURCE` strictly to Linux in `CMakeLists.txt` and `Makefile` so BSD networking APIs remain visible on FreeBSD and OpenBSD.
+- Add LibreSSL compatibility guards (`SSL_CTX_set_security_level`, `SSL_get_peer_certificate`) and switch Linux/BSD `MSG_NOSIGNAL` BIO initialization from `CRYPTO_ONCE` to POSIX `pthread_once`.
+
 ## [1.0.0] - 2026-11-27
 
 ### Added

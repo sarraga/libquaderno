@@ -36,6 +36,7 @@ let package = Package(
                 "tests",
                 "third_party/yyjson/LICENSE",
                 "third_party/yyjson/yyjson.c",
+                "src/platform/usb_bsd.c",
                 "src/platform/usb_linux.c",
                 "src/platform/usb_macos.c",
                 "src/platform/usb_win32.c",

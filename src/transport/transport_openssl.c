@@ -22,10 +22,12 @@
 #  define QSOCK_INVALID INVALID_SOCKET
 #  define qsock_close(s) closesocket(s)
 #else
+#  include <sys/types.h>
 #  include <errno.h>
 #  include <fcntl.h>
 #  include <netdb.h>
 #  include <poll.h>
+#  include <pthread.h>
 #  include <sys/socket.h>
 #  include <sys/time.h>
 #  include <unistd.h>
@@ -176,7 +178,7 @@ static qsock_t dial_tcp(const char *host, uint16_t port, int timeout_ms) {
 }
 
 #if defined(MSG_NOSIGNAL) && !defined(SO_NOSIGPIPE) && !defined(_WIN32)
-static CRYPTO_ONCE g_nosigpipe_bio_once = CRYPTO_ONCE_STATIC_INIT;
+static pthread_once_t g_nosigpipe_bio_once = PTHREAD_ONCE_INIT;
 static BIO_METHOD *g_nosigpipe_bio_meth = NULL;
 
 static int nosigpipe_fd(BIO *b) {
@@ -270,12 +272,14 @@ static int setup_tls_session(openssl_ctx_t *c) {
         if (!c->ssl_ctx) return -1;
         SSL_CTX_set_min_proto_version(c->ssl_ctx, TLS1_2_VERSION);
         SSL_CTX_set_verify(c->ssl_ctx, SSL_VERIFY_NONE, NULL);
+#if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10100000L
         SSL_CTX_set_security_level(c->ssl_ctx, 0);
+#endif
     }
     c->ssl = SSL_new(c->ssl_ctx);
     if (!c->ssl) return -1;
 #if defined(MSG_NOSIGNAL) && !defined(SO_NOSIGPIPE) && !defined(_WIN32)
-    CRYPTO_THREAD_run_once(&g_nosigpipe_bio_once, init_nosigpipe_bio);
+    pthread_once(&g_nosigpipe_bio_once, init_nosigpipe_bio);
     if (g_nosigpipe_bio_meth) {
         BIO *bio = BIO_new(g_nosigpipe_bio_meth);
         if (!bio) return -1;
@@ -292,7 +296,11 @@ static int setup_tls_session(openssl_ctx_t *c) {
 }
 
 static int verify_pinned_cert(SSL *ssl, const uint8_t *pinned_der, size_t pinned_len) {
+#if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x30000000L
     X509 *peer = SSL_get1_peer_certificate(ssl);
+#else
+    X509 *peer = SSL_get_peer_certificate(ssl);
+#endif
     if (!peer) return -2;
     unsigned char *der = NULL;
     int der_len = i2d_X509(peer, &der);
