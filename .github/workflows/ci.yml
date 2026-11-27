@@ -254,7 +254,7 @@ jobs:
             ctest --test-dir build-static --output-on-failure
 
   openbsd:
-    name: OpenBSD 7.6 (LibreSSL + native USB)
+    name: OpenBSD (LibreSSL + native USB)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -262,7 +262,6 @@ jobs:
       - name: Build & test on OpenBSD
         uses: vmactions/openbsd-vm@v1
         with:
-          release: '7.6'
           run: |
             set -e
             export PATH="/usr/local/bin:$PATH"
