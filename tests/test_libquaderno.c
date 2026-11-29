@@ -19,11 +19,70 @@
 
 #undef NDEBUG
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#if defined(_WIN32)
+#  include <direct.h>
+#  include <process.h>
+#else
+#  include <sys/stat.h>
+#  include <unistd.h>
+#endif
+
+/* ==========================================================================
+ * Portable temp dir/file helpers (MSVC has no mkdtemp/mkstemp/unistd.h)
+ * ========================================================================== */
+
+#if defined(_WIN32)
+#  define test_rmdir _rmdir
+static void test_tmp_path(char *buf, size_t cap, const char *prefix) {
+    static unsigned counter = 0;
+    const char *base = getenv("TEMP");
+    if (!base || !base[0]) base = getenv("TMP");
+    if (!base || !base[0]) base = ".";
+    snprintf(buf, cap, "%s\\%s_%d_%u", base, prefix, _getpid(), counter++);
+}
+#else
+#  define test_rmdir rmdir
+#endif
+
+/* Create a fresh, empty temp directory named after `prefix`; returns `buf` or NULL. */
+static char *test_mkdtemp(char *buf, size_t cap, const char *prefix) {
+#if defined(_WIN32)
+    for (int i = 0; i < 100; ++i) {
+        test_tmp_path(buf, cap, prefix);
+        if (_mkdir(buf) == 0) return buf;
+        if (errno != EEXIST) return NULL;
+    }
+    return NULL;
+#else
+    snprintf(buf, cap, "/tmp/%s_XXXXXX", prefix);
+    return mkdtemp(buf);
+#endif
+}
+
+/* Create a fresh temp file holding `data`; its path is written to `buf`. */
+static void test_write_tmpfile(char *buf, size_t cap, const char *prefix,
+                               const char *data, size_t len) {
+#if defined(_WIN32)
+    FILE *f = NULL;
+    for (int i = 0; i < 100 && !f; ++i) {
+        test_tmp_path(buf, cap, prefix);
+        f = fopen(buf, "wbx");
+    }
+    assert(f != NULL);
+    assert(fwrite(data, 1, len, f) == len);
+    assert(fclose(f) == 0);
+#else
+    snprintf(buf, cap, "/tmp/%s_XXXXXX", prefix);
+    int fd = mkstemp(buf);
+    assert(fd >= 0);
+    assert(write(fd, data, len) == (ssize_t)len);
+    assert(close(fd) == 0);
+#endif
+}
 
 /* ==========================================================================
  * Generic in-memory HTTP/1.1 mock transport
@@ -503,8 +562,8 @@ static void test_pairing_and_credentials(const uint8_t *cert_der, size_t cert_le
     assert(got_cert_len == cert_len && memcmp(got_cert, cert_der, cert_len) == 0);
 
     /* 2. Credentials save/load round-trip in temp dir */
-    char tmpl[] = "/tmp/libquaderno_test_XXXXXX";
-    char *dir = mkdtemp(tmpl);
+    char tmpl[512];
+    char *dir = test_mkdtemp(tmpl, sizeof(tmpl), "libquaderno_test");
     assert(dir != NULL);
     assert(q_creds_exists(dir) == 0);
     assert(q_creds_save(dir, cid, priv, pub, got_cert, got_cert_len, "850000302014492", &err) == QUADERNO_OK);
@@ -512,8 +571,10 @@ static void test_pairing_and_credentials(const uint8_t *cert_der, size_t cert_le
 
     char keypath[256];
     snprintf(keypath, sizeof(keypath), "%s/privatekey.dat", dir);
+#if !defined(_WIN32) /* POSIX permission bits */
     struct stat st;
     assert(stat(keypath, &st) == 0 && (st.st_mode & 0777) == 0600);
+#endif
 
     q_creds_t loaded;
     memset(&loaded, 0, sizeof(loaded));
@@ -528,9 +589,9 @@ static void test_pairing_and_credentials(const uint8_t *cert_der, size_t cert_le
     const char *files[] = { "deviceid.dat", "privatekey.dat", "publickey.dat", "devicecert.bin", "serial.dat" };
     for (size_t i = 0; i < 5; ++i) {
         snprintf(keypath, sizeof(keypath), "%s/%s", dir, files[i]);
-        unlink(keypath);
+        remove(keypath);
     }
-    rmdir(dir);
+    test_rmdir(dir);
 
     free(cid); free(priv); free(pub); free(got_cert);
     free(srv.wrapped_es_cert);
@@ -880,11 +941,8 @@ static void test_api_and_auth(const uint8_t *cert_der, size_t cert_len) {
     assert(st.seen_range_header == 1 && dl_bytes == 4 && strcmp(dl.data, "DF-1") == 0);
 
     /* Temp local file for upload/replace/template/firmware/custom_app */
-    char fpath[] = "/tmp/libquaderno_up_XXXXXX";
-    int fd = mkstemp(fpath);
-    assert(fd >= 0);
-    assert(write(fd, "HELLO-PDF", 9) == 9);
-    close(fd);
+    char fpath[512];
+    test_write_tmpfile(fpath, sizeof(fpath), "libquaderno_up", "HELLO-PDF", 9);
 
     char idbuf[64];
     assert(quaderno_upload_file(dev, "root", "up.pdf", "ext-up", fpath, idbuf, sizeof(idbuf)) == QUADERNO_OK);
@@ -1011,7 +1069,7 @@ static void test_api_and_auth(const uint8_t *cert_der, size_t cert_len) {
     assert(quaderno_notify_force_assigned(dev, "true") == QUADERNO_OK);
     assert(quaderno_install_custom_app(dev, fpath, "app1", "sig", "ek", "iv") == QUADERNO_OK);
 
-    unlink(fpath);
+    remove(fpath);
     quaderno_free(dev);
     free(priv);
     printf("  [PASS] auth, 401 re-auth, cert pinning, error mapping & all API v2.1 endpoints\n");
@@ -1151,8 +1209,8 @@ static void test_hardening(const uint8_t *cert_der, size_t cert_len) {
         assert(q_cert_to_der((const uint8_t *)"\x30not-a-valid-certificate", 24, &out, &out_len) != 0);
         assert(q_cert_to_der((const uint8_t *)"0123456789", 10, &out, &out_len) != 0);
 
-        char tmpl[] = "/tmp/libquaderno_hard_XXXXXX";
-        char *dir = mkdtemp(tmpl);
+        char tmpl[512];
+        char *dir = test_mkdtemp(tmpl, sizeof(tmpl), "libquaderno_hard");
         assert(dir != NULL);
         char *priv = NULL, *pub = NULL;
         assert(q_crypto_generate_keypair(&priv, &pub) == 0);
@@ -1178,9 +1236,9 @@ static void test_hardening(const uint8_t *cert_der, size_t cert_len) {
         const char *files[] = { "deviceid.dat", "privatekey.dat", "publickey.dat", "devicecert.bin", "serial.dat", "wifi_addr.dat" };
         for (size_t i = 0; i < 6; ++i) {
             snprintf(cpath, sizeof(cpath), "%s/%s", dir, files[i]);
-            unlink(cpath);
+            remove(cpath);
         }
-        rmdir(dir);
+        test_rmdir(dir);
         free(priv); free(pub);
     }
 
@@ -1236,16 +1294,13 @@ static void test_hardening(const uint8_t *cert_der, size_t cert_len) {
         assert(quaderno_last_error(dev)->http_status == 403);
 
         /* Stalled and negative upload offsets */
-        char fpath[] = "/tmp/libquaderno_uphard_XXXXXX";
-        int fd = mkstemp(fpath);
-        assert(fd >= 0);
-        assert(write(fd, "%PDF-1.4\nhello", 14) == 14);
-        close(fd);
+        char fpath[512];
+        test_write_tmpfile(fpath, sizeof(fpath), "libquaderno_uphard", "%PDF-1.4\nhello", 14);
         hm.upload_offset = 0;
         assert(quaderno_replace_file(dev, "up1", fpath, NULL, NULL, NULL) == QUADERNO_ERR_HTTP);
         hm.upload_offset = -5;
         assert(quaderno_replace_file(dev, "up1", fpath, NULL, NULL, NULL) == QUADERNO_ERR_PROTOCOL);
-        unlink(fpath);
+        remove(fpath);
 
         quaderno_free(dev);
         free(priv);
@@ -1368,19 +1423,23 @@ static void test_audit_regressions(const uint8_t *cert_der, size_t cert_len) {
 
     /* 2. Custom opts->transport must be destroyed on early quaderno_new() failure */
     {
-        char tmpl[] = "/tmp/libquaderno_own_XXXXXX";
-        char *dir = mkdtemp(tmpl);
+        char tmpl[512];
+        char *dir = test_mkdtemp(tmpl, sizeof(tmpl), "libquaderno_own");
         assert(dir != NULL);
+#if !defined(_WIN32)
         assert(chmod(dir, 0755) == 0);
+#endif
 
         char *priv = NULL, *pub = NULL;
         assert(q_crypto_generate_keypair(&priv, &pub) == 0);
         quaderno_error_t err;
         assert(q_creds_save(dir, "cid-own", priv, pub, cert_der, cert_len, "999", &err) == QUADERNO_OK);
 
+#if !defined(_WIN32)
         /* Also verify existing 0755 creds dir was tightened to 0700 */
         struct stat st;
         assert(stat(dir, &st) == 0 && (st.st_mode & 0777) == 0700);
+#endif
 
         /* Corrupt devicecert.bin to force early QUADERNO_ERR_CERT in quaderno_new() */
         char p[256];
@@ -1401,9 +1460,9 @@ static void test_audit_regressions(const uint8_t *cert_der, size_t cert_len) {
         const char *files[] = { "deviceid.dat", "privatekey.dat", "publickey.dat", "devicecert.bin", "serial.dat" };
         for (size_t i = 0; i < 5; ++i) {
             snprintf(p, sizeof(p), "%s/%s", dir, files[i]);
-            unlink(p);
+            remove(p);
         }
-        rmdir(dir);
+        test_rmdir(dir);
         free(priv); free(pub);
     }
 
@@ -1476,16 +1535,13 @@ static void test_audit_regressions(const uint8_t *cert_der, size_t cert_len) {
         quaderno_t *dev = quaderno_connect(&opts, &err);
         assert(dev != NULL);
 
-        char fpath[] = "/tmp/libquaderno_seek_XXXXXX";
-        int fd = mkstemp(fpath);
-        assert(fd >= 0);
-        assert(write(fd, "0123456789", 10) == 10);
-        close(fd);
+        char fpath[512];
+        test_write_tmpfile(fpath, sizeof(fpath), "libquaderno_seek", "0123456789", 10);
 
         quaderno_upload_result_t ures;
         assert(quaderno_replace_file(dev, "rewind1", fpath, NULL, NULL, &ures) == QUADERNO_OK);
         assert(ps.calls == 2 && ures.completed == 1 && strcmp(ures.file_revision, "rev-seek") == 0);
-        unlink(fpath);
+        remove(fpath);
         quaderno_free(dev);
         free(priv);
     }
@@ -1776,8 +1832,8 @@ static void test_v2_contracts(const uint8_t *cert_der, size_t cert_len) {
 
     /* 3. quaderno_pair() runs HTTPS+cert-pin verification through custom transport & owns it */
     {
-        char tmpl[] = "/tmp/libquaderno_pair_v2_XXXXXX";
-        char *dir = mkdtemp(tmpl);
+        char tmpl[512];
+        char *dir = test_mkdtemp(tmpl, sizeof(tmpl), "libquaderno_pair_v2");
         assert(dir != NULL);
 
         full_pair_mock_t fp;
@@ -1822,9 +1878,9 @@ static void test_v2_contracts(const uint8_t *cert_der, size_t cert_len) {
         char p[256];
         for (size_t i = 0; i < 5; ++i) {
             snprintf(p, sizeof(p), "%s/%s", dir, files[i]);
-            unlink(p);
+            remove(p);
         }
-        rmdir(dir);
+        test_rmdir(dir);
     }
 
     /* 4. Custom quaderno_discovery_t injection + struct_size validation */

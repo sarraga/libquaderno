@@ -43,6 +43,9 @@ char *quaderno_default_config_dir(void) {
 }
 
 int q_mkdir_p(const char *path, int mode) {
+#if defined(_WIN32)
+    (void)mode; /* _mkdir() takes no permission bits */
+#endif
     if (!path || !path[0]) return -1;
     char *copy = q_strdup(path);
     if (!copy) return -1;
