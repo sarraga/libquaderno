@@ -222,13 +222,17 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # pwsh only fails a step on the LAST command's exit code; make every
+      # native command failure (cmake, ctest) stop the step.
       - name: Configure
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           cmake -S . -B build `
             -DBUILD_SHARED_LIBS=${{ matrix.linkage == 'shared' && 'ON' || 'OFF' }}
 
       - name: Build & test
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           cmake --build build --config Release
           ctest --test-dir build -C Release --output-on-failure
           .\build\Release\qd.exe --version
