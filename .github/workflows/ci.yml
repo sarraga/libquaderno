@@ -18,7 +18,7 @@ jobs:
       matrix:
         linkage: [static, shared]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libssl-dev pkg-config
@@ -129,7 +129,7 @@ jobs:
     name: Linux Clang (ASan + UBSan + -Wdocumentation)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build libssl-dev
@@ -152,7 +152,7 @@ jobs:
     name: Linux (system libyyjson)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libssl-dev libyyjson-dev pkg-config
@@ -171,7 +171,7 @@ jobs:
     name: macOS (CMake shared+static + SwiftPM)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install OpenSSL
         run: brew install openssl@3
@@ -220,7 +220,7 @@ jobs:
       matrix:
         linkage: [static, shared]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Configure
         run: |
@@ -237,7 +237,7 @@ jobs:
     name: FreeBSD 14 (native USB + shared/static)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Build & test on FreeBSD
         uses: vmactions/freebsd-vm@v1
@@ -264,7 +264,7 @@ jobs:
     name: OpenBSD (LibreSSL + native USB)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Build & test on OpenBSD
         uses: vmactions/openbsd-vm@v1
