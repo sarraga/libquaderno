@@ -164,7 +164,7 @@ int main(int argc, char **argv) {
         quaderno::Device dev = open_device(g);
         return it->second(dev, rest);
     } catch (const UsageError &e) {
-        std::cerr << "qd: " << e.what() << "\n";
+        std::cerr << "qd: " << tty_safe(e.what(), true) << "\n";
         return EXIT_USAGE;
     } catch (const quaderno::Error &e) {
         if (is_verbose()) {
@@ -173,10 +173,10 @@ int main(int argc, char **argv) {
             if (!e.device_code.empty()) detail += " device_code=" + e.device_code;
             vlog(detail);
         }
-        std::cerr << "qd: " << e.what() << "\n";
+        std::cerr << "qd: " << tty_safe(e.what(), true) << "\n";
         return exit_code_for(e);
     } catch (const std::exception &e) {
-        std::cerr << "qd: " << e.what() << "\n";
+        std::cerr << "qd: " << tty_safe(e.what(), true) << "\n";
         return EXIT_ERROR;
     }
 }

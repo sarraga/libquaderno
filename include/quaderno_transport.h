@@ -169,9 +169,9 @@ typedef struct quaderno_transport {
     /**
      * Read up to len bytes from the active connection.
      *
-     * @param ctx Transport context.
-     * @param buf Non-NULL destination buffer.
-     * @param len Maximum bytes to read.
+     * @param      ctx Transport context.
+     * @param[out] buf Non-NULL destination buffer.
+     * @param      len Maximum bytes to read.
      * @return Bytes read (> 0), 0 on clean peer EOF, or -1 on I/O error.
      */
     quaderno_ssize_t (*recv)(void *ctx, void *buf, size_t len);
@@ -201,13 +201,13 @@ typedef struct quaderno_discovery {
     /**
      * Locate a reachable QUADERNO device and write its connectable address into addr_out.
      *
-     * @param ctx         Backend context.
-     * @param serial_hint Optional device serial to disambiguate multiple devices (may be NULL).
-     * @param addr_out    [out] Destination buffer for host/IP (e.g. "fe80::...%en8" or "192.168.1.42").
-     * @param addr_cap    Capacity of addr_out in bytes.
-     * @param timeout_ms  Discovery timeout in milliseconds (<= 0 uses backend default).
-     * @param err_out     [out] Optional human-readable error description buffer (may be NULL).
-     * @param err_cap     Capacity of err_out in bytes.
+     * @param      ctx         Backend context.
+     * @param      serial_hint Optional device serial to disambiguate multiple devices (may be NULL).
+     * @param[out] addr_out    Destination buffer for host/IP (e.g. "fe80::...%en8" or "192.168.1.42").
+     * @param      addr_cap    Capacity of addr_out in bytes.
+     * @param      timeout_ms  Discovery timeout in milliseconds (<= 0 uses backend default).
+     * @param[out] err_out     Optional human-readable error description buffer (may be NULL).
+     * @param      err_cap     Capacity of err_out in bytes.
      * @return QUADERNO_OK on success, or a negative quaderno_err_t code (e.g.
      *         QUADERNO_ERR_DEVICE_NOT_FOUND, QUADERNO_ERR_SERIAL_MODE,
      *         QUADERNO_ERR_UNREACHABLE, QUADERNO_ERR_BUFFER_TOO_SMALL) on failure.
@@ -246,17 +246,37 @@ QUADERNO_API quaderno_discovery_t *quaderno_discovery_usb_new(void);
  * Allocate the built-in Wi-Fi mDNS discovery backend for `_dp_fujitsu._tcp.local`
  * (macOS Bonjour / Linux Avahi cache fast-path + LAN-pinned UDP multicast fallback).
  *
+ * Equivalent to quaderno_discovery_mdns_new_pinned(NULL, 0).
+ *
  * @return Newly allocated backend (caller frees via d->destroy(d->ctx), or transfers
  *         ownership via quaderno_options_t::discovery), or NULL on OOM.
  */
 QUADERNO_API quaderno_discovery_t *quaderno_discovery_mdns_new(void);
 
 /**
+ * Allocate the built-in Wi-Fi mDNS discovery backend with optional TLS 1.2+ leaf
+ * certificate pin verification on discovered candidates.
+ *
+ * When pinned_der is non-NULL and pinned_len > 0, the bytes are copied internally
+ * and every mDNS candidate on port 8080 must also present the matching X.509 DER
+ * leaf certificate on HTTPS port 8443 before being accepted.
+ *
+ * @param pinned_der Optional expected peer leaf X.509 certificate in DER format
+ *                   (may be NULL only when pinned_len == 0).
+ * @param pinned_len Byte length of pinned_der (must be 0 when pinned_der is NULL).
+ * @return Newly allocated backend (caller frees via d->destroy(d->ctx), or transfers
+ *         ownership via quaderno_options_t::discovery), or NULL on invalid args
+ *         (pinned_der == NULL with pinned_len > 0) or out of memory.
+ */
+QUADERNO_API quaderno_discovery_t *quaderno_discovery_mdns_new_pinned(const uint8_t *pinned_der,
+                                                                      size_t pinned_len);
+
+/**
  * Derive the QUADERNO USB Ethernet IPv6 link-local address from its numeric serial number.
  *
- * @param serial  Non-empty ASCII decimal serial string (e.g. "850000302014492").
- * @param out     [out] Buffer receiving "fe80::xxxx:xxxx:xxxx:xxxx" (NUL-terminated).
- * @param out_cap Capacity of out in bytes (must be >= 26).
+ * @param      serial  Non-empty ASCII decimal serial string (e.g. "850000302014492").
+ * @param[out] out     Buffer receiving "fe80::xxxx:xxxx:xxxx:xxxx" (NUL-terminated).
+ * @param      out_cap Capacity of out in bytes (must be >= 26).
  * @return QUADERNO_OK on success,
  *         QUADERNO_ERR_INVALID_ARG if serial is NULL/empty/non-numeric or out is NULL/out_cap == 0,
  *         QUADERNO_ERR_BUFFER_TOO_SMALL if out_cap cannot hold the formatted address.
@@ -291,19 +311,25 @@ typedef struct quaderno_discover_opts {
  * Zero-initialize a quaderno_discover_opts_t and set struct_size = sizeof(*opts).
  * Safe when opts == NULL.
  *
- * @param opts [out] Options struct to initialize (may be NULL).
+ * @param[out] opts Options struct to initialize (may be NULL).
  */
 QUADERNO_API void quaderno_discover_opts_init(quaderno_discover_opts_t *opts);
 
 /**
  * Locate a reachable QUADERNO device using USB, Wi-Fi, or a caller-supplied discovery backend.
  *
- * @param opts     Non-NULL discovery options (mode must not be QUADERNO_CONN_DIRECT).
- *                 If opts->discovery is non-NULL, it is invoked directly and caller retains ownership.
- * @param addr_out [out] Buffer receiving the resolved host/IP on success.
- * @param addr_cap Capacity of addr_out in bytes.
- * @param err_out  [out] Optional buffer receiving a diagnostic message on failure (may be NULL).
- * @param err_cap  Capacity of err_out in bytes.
+ * In QUADERNO_CONN_AUTO mode, probes OS-native USB first (automatically sending the
+ * CDC-ACM -> ECM/RNDIS mode-switch command when needed) and falls back to Wi-Fi
+ * (probing opts->cached_wifi_addr first, then Bonjour/Avahi/UDP mDNS). When
+ * opts->pinned_cert_der is provided, Wi-Fi candidates are verified against the pinned
+ * leaf X.509 certificate over TLS 1.2+ before being returned.
+ *
+ * @param      opts     Non-NULL discovery options (mode must not be QUADERNO_CONN_DIRECT).
+ *                      If opts->discovery is non-NULL, it is invoked directly and caller retains ownership.
+ * @param[out] addr_out Buffer receiving the resolved host/IP on success.
+ * @param      addr_cap Capacity of addr_out in bytes.
+ * @param[out] err_out  Optional buffer receiving a diagnostic message on failure (may be NULL).
+ * @param      err_cap  Capacity of err_out in bytes.
  * @return QUADERNO_OK on success, or a negative quaderno_err_t code:
  *         - QUADERNO_ERR_INVALID_ARG      (NULL args, invalid struct_size, or mode == DIRECT)
  *         - QUADERNO_ERR_DEVICE_NOT_FOUND (no matching device, or ambiguous multiple devices)
@@ -319,7 +345,7 @@ QUADERNO_API quaderno_err_t quaderno_discover_ex(const quaderno_discover_opts_t 
 /**
  * Return the OS-default credentials directory path:
  *   $QUADERNO_CONFIG > $XDG_CONFIG_HOME/quaderno > $HOME/.config/quaderno (POSIX)
- *   $QUADERNO_CONFIG > %APPDATA%\quaderno (Windows).
+ *   $QUADERNO_CONFIG > %APPDATA%\\quaderno (Windows).
  *
  * @return Heap-allocated NUL-terminated path (caller must free via quaderno_free_mem()),
  *         or NULL if environment variables are unset or allocation fails.

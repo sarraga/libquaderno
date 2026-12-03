@@ -133,7 +133,11 @@ static size_t list_openbsd_usb(q_usb_dev_t out[], size_t cap) {
     for (int bus = 0; bus < 8 && count < cap; ++bus) {
         char devpath[32];
         snprintf(devpath, sizeof(devpath), "/dev/usb%d", bus);
-        int fd = open(devpath, O_RDONLY);
+        int oflags = O_RDONLY;
+#  ifdef O_CLOEXEC
+        oflags |= O_CLOEXEC;
+#  endif
+        int fd = open(devpath, oflags);
         if (fd < 0) continue;
         for (int addr = 1; addr < USB_MAX_DEVICES && count < cap; ++addr) {
             struct usb_device_info di;
@@ -166,19 +170,19 @@ static size_t list_openbsd_usb(q_usb_dev_t out[], size_t cap) {
     return count;
 }
 
-static int probe_openbsd_cdce(const char *serial_hint, const char *ip,
-                              char *addr_out, size_t addr_cap) {
+static quaderno_err_t probe_openbsd_cdce(const char *serial_hint, const char *ip,
+                                         char *addr_out, size_t addr_cap) {
     (void)serial_hint;
     struct ifaddrs *ifa = NULL;
-    if (getifaddrs(&ifa) != 0 || !ifa) return -1;
-    int found = -1;
+    if (getifaddrs(&ifa) != 0 || !ifa) return QUADERNO_ERR_UNREACHABLE;
+    quaderno_err_t found = QUADERNO_ERR_UNREACHABLE;
     for (struct ifaddrs *cur = ifa; cur; cur = cur->ifa_next) {
         if (!cur->ifa_name || strncmp(cur->ifa_name, "cdce", 4) != 0) continue;
         if ((cur->ifa_flags & IFF_UP) == 0) continue;
         char scoped[160];
         snprintf(scoped, sizeof(scoped), "%s%%%s", ip, cur->ifa_name);
         if (q_probe_tcp(scoped, QUADERNO_HTTPS_PORT, Q_USB_PROBE_TIMEOUT_MS)) {
-            if (q_copy_cstr(scoped, addr_out, addr_cap) == QUADERNO_OK) found = 0;
+            found = q_copy_cstr(scoped, addr_out, addr_cap);
             break;
         }
     }

@@ -145,7 +145,7 @@ int main(void) {
 }
 ```
 
-> **Note:** `quaderno_pair()` refuses to overwrite existing credentials unless `force != 0`. After saving credentials, it automatically verifies HTTPS `:8443` authentication with the saved TLS pin.
+> **Note:** `quaderno_pair()` refuses to overwrite existing credentials unless `force != 0`. It fails closed (`QUADERNO_ERR_CERT`) if the device omits or returns an invalid X.509 certificate, and verifies HTTPS `:8443` authentication + TLS certificate pinning in memory **before** persisting credentials to disk.
 
 ---
 
@@ -391,7 +391,8 @@ Include `"quaderno.hpp"` for zero-leak RAII handles, `std::string` / `std::vecto
 
 int main() {
     try {
-        quaderno_options_t opts{};
+        quaderno_options_t opts;
+        quaderno_options_init(&opts);
         opts.conn_mode = QUADERNO_CONN_AUTO;
         quaderno::Device dev(opts); // connects & authenticates
 
@@ -437,7 +438,8 @@ int main() {
 ### Pairing in C++17
 
 ```cpp
-quaderno_options_t opts{};
+quaderno_options_t opts;
+quaderno_options_init(&opts);
 opts.conn_mode = QUADERNO_CONN_AUTO;
 
 quaderno::pair(opts, []() -> std::optional<std::string> {
@@ -477,10 +479,11 @@ See [tests/test_libquaderno.c](../tests/test_libquaderno.c) for a complete in-me
 | `quaderno_template_t` | `quaderno_get_template()` | `quaderno_template_free(&tpl)` |
 | `quaderno_template_list_t` | `quaderno_list_templates()` | `quaderno_template_list_free(&tlist)` |
 | `quaderno_wifi_ap_list_t` | `quaderno_wifi_scan()` | `quaderno_wifi_ap_list_free(&aplist)` |
+| `quaderno_creds_info_t` | `quaderno_creds_inspect()` | `quaderno_creds_info_free(&ci)` |
 | `char **` + `size_t` | `quaderno_preset_marks()` | `quaderno_string_list_free(marks, count)` |
 | Raw `char *` / `uint8_t *` | `*_json()`, `quaderno_default_config_dir()`, `quaderno_register()` outputs | `quaderno_free_mem(ptr)` |
-| `quaderno_transport_t *` | `quaderno_transport_openssl_new()` | Transferred to `quaderno_new()`, or `t->destroy(t->ctx)` |
-| `quaderno_discovery_t *` | `quaderno_discovery_{usb,mdns}_new()` | `d->destroy(d->ctx)` |
+| `quaderno_transport_t *` | `quaderno_transport_openssl_new()` | Transferred to `quaderno_new()` / `quaderno_connect()` / `quaderno_pair()`, or `t->destroy(t->ctx)` |
+| `quaderno_discovery_t *` | `quaderno_discovery_{usb,mdns}_new()`, `quaderno_discovery_mdns_new_pinned()` | Transferred via `opts.discovery` to `quaderno_new()` / `quaderno_connect()` / `quaderno_pair()`, or `d->destroy(d->ctx)` |
 
 ### Thread Safety
 

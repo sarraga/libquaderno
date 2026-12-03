@@ -12,9 +12,8 @@
 /* --- Telemetry & configs ------------------------------------------------------ */
 
 quaderno_err_t quaderno_battery(quaderno_t *dev, quaderno_battery_t *out) {
-    if (!dev || !out) return QUADERNO_ERR_INVALID_ARG;
-    memset(out, 0, sizeof(*out));
-    out->level = -1;
+    if (out) { memset(out, 0, sizeof(*out)); out->level = -1; }
+    if (!dev || !out) return q_session_invalid_arg(dev, "quaderno_battery: invalid arguments");
     qjson_doc_t *doc = NULL;
     const qjson_val_t *j = NULL;
     quaderno_err_t rc = q_session_call_json(dev, "GET", "/system/status/battery", NULL, &doc, &j);
@@ -31,8 +30,8 @@ quaderno_err_t quaderno_battery(quaderno_t *dev, quaderno_battery_t *out) {
 }
 
 quaderno_err_t quaderno_storage(quaderno_t *dev, quaderno_storage_t *out) {
-    if (!dev || !out) return QUADERNO_ERR_INVALID_ARG;
-    memset(out, 0, sizeof(*out));
+    if (out) memset(out, 0, sizeof(*out));
+    if (!dev || !out) return q_session_invalid_arg(dev, "quaderno_storage: invalid arguments");
     qjson_doc_t *doc = NULL;
     const qjson_val_t *j = NULL;
     quaderno_err_t rc = q_session_call_json(dev, "GET", "/system/status/storage", NULL, &doc, &j);
@@ -45,7 +44,8 @@ quaderno_err_t quaderno_storage(quaderno_t *dev, quaderno_storage_t *out) {
 
 quaderno_err_t quaderno_firmware_version(quaderno_t *dev, char *ver_out, size_t ver_cap,
                                          char *model_out, size_t model_cap) {
-    if (!dev) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || (ver_out && ver_cap == 0) || (model_out && model_cap == 0))
+        return q_session_invalid_arg(dev, "quaderno_firmware_version: invalid arguments");
     qjson_doc_t *doc = NULL;
     const qjson_val_t *j = NULL;
     quaderno_err_t rc = q_session_call_json(dev, "GET", "/system/status/firmware_version",
@@ -60,7 +60,8 @@ quaderno_err_t quaderno_firmware_version(quaderno_t *dev, char *ver_out, size_t 
 }
 
 quaderno_err_t quaderno_mac_address(quaderno_t *dev, char *out, size_t out_cap) {
-    if (!dev || !out || out_cap == 0) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !out || out_cap == 0)
+        return q_session_invalid_arg(dev, "quaderno_mac_address: invalid arguments");
     qjson_doc_t *doc = NULL;
     const qjson_val_t *j = NULL;
     quaderno_err_t rc = q_session_call_json(dev, "GET", "/system/status/mac_address",
@@ -107,7 +108,8 @@ quaderno_err_t quaderno_get_configs_json(quaderno_t *dev, int version, char **js
 }
 
 quaderno_err_t quaderno_get_config(quaderno_t *dev, const char *key, char *out, size_t out_cap) {
-    if (!dev || !key || !out || out_cap == 0) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !key || !out || out_cap == 0)
+        return q_session_invalid_arg(dev, "quaderno_get_config: invalid arguments");
     qbuf_t url;
     qbuf_init(&url);
     qbuf_append_str(&url, "/system/configs/");
@@ -133,7 +135,8 @@ quaderno_err_t quaderno_get_config(quaderno_t *dev, const char *key, char *out, 
 }
 
 quaderno_err_t quaderno_set_config(quaderno_t *dev, const char *key, const char *value) {
-    if (!dev || !key || !value) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !key || !value)
+        return q_session_invalid_arg(dev, "quaderno_set_config: invalid arguments");
     qbuf_t url, body;
     qbuf_init(&url);
     qbuf_init(&body);
@@ -170,7 +173,8 @@ static void parse_wifi_ap(const qjson_val_t *j, quaderno_wifi_ap_t *out) {
 }
 
 quaderno_err_t quaderno_wifi_state(quaderno_t *dev, quaderno_wifi_ap_t *out) {
-    if (!dev || !out) return QUADERNO_ERR_INVALID_ARG;
+    if (out) memset(out, 0, sizeof(*out));
+    if (!dev || !out) return q_session_invalid_arg(dev, "quaderno_wifi_state: invalid arguments");
     qjson_doc_t *doc = NULL;
     const qjson_val_t *j = NULL;
     quaderno_err_t rc = q_session_call_json(dev, "GET", "/system/status/wifi_state", NULL, &doc, &j);
@@ -181,8 +185,8 @@ quaderno_err_t quaderno_wifi_state(quaderno_t *dev, quaderno_wifi_ap_t *out) {
 }
 
 quaderno_err_t quaderno_wifi_scan(quaderno_t *dev, quaderno_wifi_ap_list_t *out) {
-    if (!dev || !out) return QUADERNO_ERR_INVALID_ARG;
-    memset(out, 0, sizeof(*out));
+    if (out) memset(out, 0, sizeof(*out));
+    if (!dev || !out) return q_session_invalid_arg(dev, "quaderno_wifi_scan: invalid arguments");
     qjson_doc_t *doc = NULL;
     const qjson_val_t *j = NULL;
     quaderno_err_t rc = q_session_call_json(dev, "POST", "/system/controls/wifi_accesspoints/scan",
@@ -225,13 +229,14 @@ static const char *tristate_wire_bool(quaderno_tristate_t v, int default_true) {
 }
 
 quaderno_err_t quaderno_wifi_add(quaderno_t *dev, const quaderno_wifi_config_t *raw_cfg) {
-    if (!dev || !raw_cfg) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !raw_cfg) return q_session_invalid_arg(dev, "quaderno_wifi_add: invalid arguments");
     quaderno_wifi_config_t cfg;
     if (q_read_extensible_opts(raw_cfg, raw_cfg->struct_size, &cfg, sizeof(cfg)) != QUADERNO_OK) {
         return q_session_set_error(dev, QUADERNO_ERR_INVALID_ARG, 0, NULL,
                                    "invalid quaderno_wifi_config_t struct_size");
     }
-    if (!cfg.ssid || !cfg.security) return QUADERNO_ERR_INVALID_ARG;
+    if (!cfg.ssid || !cfg.security)
+        return q_session_invalid_arg(dev, "quaderno_wifi_add: ssid and security are required");
 
     qbuf_t body;
     qbuf_init(&body);
@@ -267,7 +272,8 @@ quaderno_err_t quaderno_wifi_add(quaderno_t *dev, const quaderno_wifi_config_t *
 }
 
 quaderno_err_t quaderno_wifi_delete(quaderno_t *dev, const char *ssid, const char *security) {
-    if (!dev || !ssid || !security) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !ssid || !security)
+        return q_session_invalid_arg(dev, "quaderno_wifi_delete: invalid arguments");
     qbuf_t url;
     qbuf_init(&url);
     qbuf_append_str(&url, "/system/configs/wifi_accesspoints/");
@@ -305,7 +311,8 @@ quaderno_err_t quaderno_pen_buttons_json(quaderno_t *dev, int assigning_only, in
 }
 
 quaderno_err_t quaderno_set_pen_buttons_json(quaderno_t *dev, const char *json) {
-    if (!dev || !json) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !json)
+        return q_session_invalid_arg(dev, "quaderno_set_pen_buttons_json: invalid arguments");
     return q_session_call_empty(dev, "PUT", "/system/configs/pen_buttons_function", json);
 }
 
@@ -318,7 +325,8 @@ quaderno_err_t quaderno_certs_json(quaderno_t *dev, int client_certs, char **jso
 
 quaderno_err_t quaderno_install_ca_cert(quaderno_t *dev, const char *name, const char *filename,
                                         const uint8_t *data, size_t len) {
-    if (!dev || !name || !filename || !data) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !name || !filename || !data)
+        return q_session_invalid_arg(dev, "quaderno_install_ca_cert: invalid arguments");
     char *b64 = q_base64_encode(data, len);
     if (!b64) return q_session_set_error(dev, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
     qbuf_t body;
@@ -340,7 +348,8 @@ quaderno_err_t quaderno_install_ca_cert(quaderno_t *dev, const char *name, const
 quaderno_err_t quaderno_install_client_cert(quaderno_t *dev, const char *name,
                                             const char *filename, const uint8_t *data, size_t len,
                                             const char *password) {
-    if (!dev || !name || !filename || !data) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !name || !filename || !data)
+        return q_session_invalid_arg(dev, "quaderno_install_client_cert: invalid arguments");
     char *b64 = q_base64_encode(data, len);
     if (!b64) return q_session_set_error(dev, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
     qbuf_t body;
@@ -421,7 +430,8 @@ static void build_indication_body(qbuf_t *body, const quaderno_dialog_t *d, int 
 
 quaderno_err_t quaderno_indicate(quaderno_t *dev, const quaderno_dialog_t *dialog,
                                  int show_animation, char *id_out, size_t id_cap) {
-    if (!dev || !dialog) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !dialog || (id_out && id_cap == 0))
+        return q_session_invalid_arg(dev, "quaderno_indicate: invalid arguments");
     qbuf_t body;
     build_indication_body(&body, dialog, show_animation);
     if (!qbuf_ok(&body)) {
@@ -442,7 +452,8 @@ quaderno_err_t quaderno_indicate(quaderno_t *dev, const quaderno_dialog_t *dialo
 
 quaderno_err_t quaderno_update_indication(quaderno_t *dev, const char *indication_id,
                                           const quaderno_dialog_t *dialog, int show_animation) {
-    if (!dev || !indication_id || !dialog) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !indication_id || !dialog)
+        return q_session_invalid_arg(dev, "quaderno_update_indication: invalid arguments");
     qbuf_t url, body;
     qbuf_init(&url);
     qbuf_append_str(&url, "/system/controls/indicate/");
@@ -459,7 +470,8 @@ quaderno_err_t quaderno_update_indication(quaderno_t *dev, const char *indicatio
 }
 
 quaderno_err_t quaderno_dismiss_indication(quaderno_t *dev, const char *indication_id) {
-    if (!dev || !indication_id) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !indication_id)
+        return q_session_invalid_arg(dev, "quaderno_dismiss_indication: invalid arguments");
     qbuf_t url;
     qbuf_init(&url);
     qbuf_append_str(&url, "/system/controls/indicate/");
@@ -474,8 +486,9 @@ quaderno_err_t quaderno_dismiss_indication(quaderno_t *dev, const char *indicati
 }
 
 quaderno_err_t quaderno_firmware_precheck(quaderno_t *dev, quaderno_firmware_precheck_t *out) {
-    if (!dev || !out) return QUADERNO_ERR_INVALID_ARG;
-    memset(out, 0, sizeof(*out));
+    if (out) memset(out, 0, sizeof(*out));
+    if (!dev || !out)
+        return q_session_invalid_arg(dev, "quaderno_firmware_precheck: invalid arguments");
     qjson_doc_t *doc = NULL;
     const qjson_val_t *j = NULL;
     quaderno_err_t rc = q_session_call_json(dev, "GET",
@@ -492,7 +505,9 @@ quaderno_err_t quaderno_firmware_precheck(quaderno_t *dev, quaderno_firmware_pre
 
 quaderno_err_t quaderno_upload_firmware(quaderno_t *dev, const char *pkg_path,
                                         quaderno_upload_result_t *out) {
-    if (!dev || !pkg_path) return QUADERNO_ERR_INVALID_ARG;
+    if (out) memset(out, 0, sizeof(*out));
+    if (!dev || !pkg_path)
+        return q_session_invalid_arg(dev, "quaderno_upload_firmware: invalid arguments");
     FILE *f = NULL;
     int64_t sz = 0;
     if (q_transfer_open_file(pkg_path, &f, &sz) != 0)
@@ -523,7 +538,8 @@ quaderno_err_t quaderno_notify_logout_result(quaderno_t *dev, int success) {
 }
 
 quaderno_err_t quaderno_notify_force_assigned(quaderno_t *dev, const char *value) {
-    if (!dev || !value) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !value)
+        return q_session_invalid_arg(dev, "quaderno_notify_force_assigned: invalid arguments");
     qbuf_t body;
     qbuf_init(&body);
     qbuf_append_str(&body, "{\"value\":");
@@ -542,14 +558,17 @@ quaderno_err_t quaderno_install_custom_app(quaderno_t *dev, const char *pkg_path
                                            const char *application_id, const char *signature,
                                            const char *encrypted_key_crypto, const char *iv) {
     if (!dev || !pkg_path || !application_id || !signature || !encrypted_key_crypto || !iv)
-        return QUADERNO_ERR_INVALID_ARG;
+        return q_session_invalid_arg(dev, "quaderno_install_custom_app: invalid arguments");
     uint8_t *raw = NULL;
     size_t len = 0;
     if (q_read_file_all(pkg_path, &raw, &len) != 0)
         return q_session_set_error(dev, QUADERNO_ERR_IO, 0, NULL, "cannot open %s", pkg_path);
 
     char boundary[37];
-    q_crypto_uuid4(boundary);
+    if (q_crypto_uuid4(boundary) != 0) {
+        free(raw);
+        return q_session_set_error(dev, QUADERNO_ERR_CRYPTO, 0, NULL, "multipart boundary RNG failed");
+    }
     qbuf_t body, ctype, url;
     qbuf_init(&body); qbuf_init(&ctype); qbuf_init(&url);
     qbuf_append_fmt(&ctype, "multipart/form-data; boundary=%s", boundary);

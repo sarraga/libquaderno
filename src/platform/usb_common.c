@@ -26,6 +26,9 @@ int q_usb_switch_tty_posix(const char *tty_path) {
 #  ifdef O_NOFOLLOW
     flags |= O_NOFOLLOW;
 #  endif
+#  ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#  endif
     int fd = open(tty_path, flags);
     if (fd < 0) return (errno == EACCES || errno == EPERM) ? -2 : -1;
     if (!isatty(fd)) {
@@ -49,9 +52,16 @@ int q_usb_switch_tty_posix(const char *tty_path) {
 }
 #endif
 
+typedef struct {
+    quaderno_discovery_t vtable;
+    q_discover_detail_t  last_detail;
+} usb_disc_ctx_t;
+
 static quaderno_err_t choose_usb_dev(const q_usb_dev_t devs[], size_t count,
                                      const char *serial_hint, q_usb_dev_t *chosen,
-                                     char *err_out, size_t err_cap) {
+                                     char *err_out, size_t err_cap,
+                                     q_discover_detail_t *detail_out) {
+    if (detail_out) *detail_out = Q_DISC_DETAIL_NONE;
     if (count == 0) {
         q_strlcpy(err_out, "no QUADERNO on USB: plug it in with a data cable and wake it", err_cap);
         return QUADERNO_ERR_DEVICE_NOT_FOUND;
@@ -68,6 +78,7 @@ static quaderno_err_t choose_usb_dev(const q_usb_dev_t devs[], size_t count,
             q_strlcpy(chosen->serial, serial_hint, sizeof(chosen->serial));
             return QUADERNO_OK;
         }
+        if (detail_out) *detail_out = Q_DISC_DETAIL_SERIAL_MISMATCH;
         if (err_out && err_cap > 0) {
             snprintf(err_out, err_cap,
                      "the QUADERNO on USB (serial %s) isn't the one these credentials were "
@@ -77,6 +88,7 @@ static quaderno_err_t choose_usb_dev(const q_usb_dev_t devs[], size_t count,
         return QUADERNO_ERR_DEVICE_NOT_FOUND;
     }
     if (count > 1) {
+        if (detail_out) *detail_out = Q_DISC_DETAIL_AMBIGUOUS;
         if (err_out && err_cap > 0) {
             snprintf(err_out, err_cap,
                      "%zu QUADERNOs on USB: connect only the one to use or pass serial_hint",
@@ -188,11 +200,19 @@ static quaderno_err_t wait_network_ready(const q_os_usb_driver_t *drv, const cha
                 if (cur.iface[0]) {
                     char scoped[160];
                     snprintf(scoped, sizeof(scoped), "%s%%%s", ip, cur.iface);
-                    if (q_probe_tcp(scoped, QUADERNO_HTTPS_PORT, Q_USB_PROBE_TIMEOUT_MS))
-                        return q_copy_cstr(scoped, addr_out, addr_cap);
-                } else if (drv->probe_fallback
-                           && drv->probe_fallback(serial, ip, addr_out, addr_cap) == 0) {
-                    return QUADERNO_OK;
+                    if (q_probe_tcp(scoped, QUADERNO_HTTPS_PORT, Q_USB_PROBE_TIMEOUT_MS)) {
+                        quaderno_err_t crc = q_copy_cstr(scoped, addr_out, addr_cap);
+                        if (crc != QUADERNO_OK)
+                            q_strlcpy(err_out, "address buffer too small", err_cap);
+                        return crc;
+                    }
+                } else if (drv->probe_fallback) {
+                    quaderno_err_t fb = drv->probe_fallback(serial, ip, addr_out, addr_cap);
+                    if (fb == QUADERNO_OK) return QUADERNO_OK;
+                    if (fb == QUADERNO_ERR_BUFFER_TOO_SMALL) {
+                        q_strlcpy(err_out, "address buffer too small", err_cap);
+                        return fb;
+                    }
                 }
             }
             if (q_now_ms() >= deadline)
@@ -205,10 +225,15 @@ static quaderno_err_t wait_network_ready(const q_os_usb_driver_t *drv, const cha
     }
 }
 
-static quaderno_err_t usb_common_discover(void *ctx, const char *serial_hint,
+static quaderno_err_t usb_common_discover(void *vctx, const char *serial_hint,
                                           char *addr_out, size_t addr_cap, int timeout_ms,
                                           char *err_out, size_t err_cap) {
-    (void)ctx;
+    usb_disc_ctx_t *u = (usb_disc_ctx_t *)vctx;
+    if (u) u->last_detail = Q_DISC_DETAIL_NONE;
+    if (!addr_out || addr_cap == 0) {
+        q_strlcpy(err_out, "addr_out is NULL or addr_cap is 0", err_cap);
+        return QUADERNO_ERR_INVALID_ARG;
+    }
     const q_os_usb_driver_t *drv = q_os_usb_driver();
     if (!drv || !drv->supported || !drv->list) {
         q_strlcpy(err_out, "USB auto-discovery is not implemented on this OS; use --wifi or --addr",
@@ -220,13 +245,18 @@ static quaderno_err_t usb_common_discover(void *ctx, const char *serial_hint,
     size_t count = drv->list(devs, 8);
     if (count == 0 && drv->probe_fallback && serial_hint && serial_hint[0]) {
         char ip[64];
-        if (quaderno_ipv6_from_serial(serial_hint, ip, sizeof(ip)) == QUADERNO_OK
-            && drv->probe_fallback(serial_hint, ip, addr_out, addr_cap) == 0) {
-            return QUADERNO_OK;
+        if (quaderno_ipv6_from_serial(serial_hint, ip, sizeof(ip)) == QUADERNO_OK) {
+            quaderno_err_t fb = drv->probe_fallback(serial_hint, ip, addr_out, addr_cap);
+            if (fb == QUADERNO_OK) return QUADERNO_OK;
+            if (fb == QUADERNO_ERR_BUFFER_TOO_SMALL) {
+                q_strlcpy(err_out, "address buffer too small", err_cap);
+                return fb;
+            }
         }
     }
 
-    quaderno_err_t rc = choose_usb_dev(devs, count, serial_hint, &dev, err_out, err_cap);
+    quaderno_err_t rc = choose_usb_dev(devs, count, serial_hint, &dev, err_out, err_cap,
+                                       u ? &u->last_detail : NULL);
     if (rc != QUADERNO_OK) return rc;
 
     char ip[64];
@@ -247,15 +277,21 @@ static quaderno_err_t usb_common_discover(void *ctx, const char *serial_hint,
                               addr_out, addr_cap, err_out, err_cap);
 }
 
-static void usb_common_destroy(void *ctx) { free(ctx); }
+static void usb_common_destroy(void *vctx) { free(vctx); }
+
+q_discover_detail_t q_usb_last_detail(const quaderno_discovery_t *d) {
+    if (!d || d->discover != usb_common_discover || !d->ctx)
+        return Q_DISC_DETAIL_NONE;
+    return ((const usb_disc_ctx_t *)d->ctx)->last_detail;
+}
 
 quaderno_discovery_t *quaderno_discovery_usb_new(void) {
-    quaderno_discovery_t *d = calloc(1, sizeof(*d));
-    if (!d) return NULL;
+    usb_disc_ctx_t *u = calloc(1, sizeof(*u));
+    if (!u) return NULL;
     const q_os_usb_driver_t *drv = q_os_usb_driver();
-    d->name = (drv && drv->name) ? drv->name : "usb";
-    d->ctx = d;
-    d->discover = usb_common_discover;
-    d->destroy = usb_common_destroy;
-    return d;
+    u->vtable.name = (drv && drv->name) ? drv->name : "usb";
+    u->vtable.ctx = u;
+    u->vtable.discover = usb_common_discover;
+    u->vtable.destroy = usb_common_destroy;
+    return &u->vtable;
 }

@@ -20,14 +20,6 @@ static const uint8_t Q_SWITCH_TO_RNDIS[10] = {
     0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, QUADERNO_USB_MODE_RNDIS, 0x04
 };
 
-static void ensure_winsock(void) {
-    static int ready = 0;
-    if (!ready) {
-        WSADATA wd;
-        if (WSAStartup(MAKEWORD(2, 2), &wd) == 0) ready = 1;
-    }
-}
-
 static int switch_com_rndis(const char *com_port) {
     char path[64];
     snprintf(path, sizeof(path), "\\\\.\\%s", com_port);
@@ -53,7 +45,7 @@ static int switch_com_rndis(const char *com_port) {
 }
 
 static size_t list_win32_usb(q_usb_dev_t out[], size_t cap) {
-    ensure_winsock();
+    q_ensure_winsock();
     size_t count = 0;
 
     /* 1. CDC-ACM serial COM ports (PID 1656) */
@@ -76,9 +68,19 @@ static size_t list_win32_usb(q_usb_dev_t out[], size_t cap) {
 
             HKEY hkey = SetupDiOpenDevRegKey(info, &data, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
             if (hkey != INVALID_HANDLE_VALUE) {
-                DWORD sz = (DWORD)sizeof(it->tty), type = 0;
-                if (RegQueryValueExA(hkey, "PortName", NULL, &type, (LPBYTE)it->tty, &sz) != ERROR_SUCCESS)
+                DWORD sz = (DWORD)(sizeof(it->tty) - 1), type = 0;
+                if (RegQueryValueExA(hkey, "PortName", NULL, &type, (LPBYTE)it->tty, &sz) == ERROR_SUCCESS
+                    && type == REG_SZ && sz > 0 && sz < sizeof(it->tty)) {
+                    it->tty[sz] = '\0';
+                    int valid = (strncmp(it->tty, "COM", 3) == 0
+                                 && it->tty[3] >= '0' && it->tty[3] <= '9');
+                    for (const char *p = it->tty + 3; valid && *p; ++p) {
+                        if (*p < '0' || *p > '9') valid = 0;
+                    }
+                    if (!valid) it->tty[0] = '\0';
+                } else {
                     it->tty[0] = '\0';
+                }
                 RegCloseKey(hkey);
             }
         }
@@ -108,33 +110,33 @@ static size_t list_win32_usb(q_usb_dev_t out[], size_t cap) {
     return count;
 }
 
-static int probe_win32_rndis(const char *serial_hint, const char *ip,
-                             char *addr_out, size_t addr_cap) {
+static quaderno_err_t probe_win32_rndis(const char *serial_hint, const char *ip,
+                                        char *addr_out, size_t addr_cap) {
     (void)serial_hint;
-    ensure_winsock();
+    q_ensure_winsock();
     ULONG sz = 32768;
     PIP_ADAPTER_ADDRESSES addrs = (PIP_ADAPTER_ADDRESSES)malloc(sz);
-    if (!addrs) return -1;
+    if (!addrs) return QUADERNO_ERR_NOMEM;
     ULONG rc = GetAdaptersAddresses(AF_INET6, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
                                     NULL, addrs, &sz);
     if (rc == ERROR_BUFFER_OVERFLOW) {
         PIP_ADAPTER_ADDRESSES grown = (PIP_ADAPTER_ADDRESSES)realloc(addrs, sz);
-        if (!grown) { free(addrs); return -1; }
+        if (!grown) { free(addrs); return QUADERNO_ERR_NOMEM; }
         addrs = grown;
         rc = GetAdaptersAddresses(AF_INET6, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
                                   NULL, addrs, &sz);
     }
     if (rc != NO_ERROR) {
         free(addrs);
-        return -1;
+        return QUADERNO_ERR_UNREACHABLE;
     }
-    int found = -1;
+    quaderno_err_t found = QUADERNO_ERR_UNREACHABLE;
     for (PIP_ADAPTER_ADDRESSES a = addrs; a; a = a->Next) {
         if (a->OperStatus != IfOperStatusUp) continue;
         char scoped[128];
         snprintf(scoped, sizeof(scoped), "%s%%%lu", ip, (unsigned long)a->Ipv6IfIndex);
         if (q_probe_tcp(scoped, QUADERNO_HTTPS_PORT, Q_USB_PROBE_TIMEOUT_MS)) {
-            if (q_copy_cstr(scoped, addr_out, addr_cap) == QUADERNO_OK) found = 0;
+            found = q_copy_cstr(scoped, addr_out, addr_cap);
             break;
         }
     }

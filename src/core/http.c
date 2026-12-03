@@ -20,7 +20,7 @@
 void qhttp_resp_free(qhttp_resp_t *r) {
     if (!r) return;
     qbuf_free(&r->body);
-    free(r->set_cookie);
+    q_free_secret_str(r->set_cookie);
     r->set_cookie = NULL;
     r->status = 0;
     r->will_close = 0;
@@ -47,12 +47,52 @@ static int ci_contains(const char *hay, const char *needle) {
     return 0;
 }
 
-static int has_crlf(const char *s) {
+static int is_http_token_char(unsigned char c) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+        return 1;
+    return strchr("!#$%&'*+-.^_`|~", (int)c) != NULL;
+}
+
+static int is_valid_http_method(const char *m) {
+    if (!m || !m[0]) return 0;
+    for (; *m; ++m) {
+        if (!is_http_token_char((unsigned char)*m)) return 0;
+    }
+    return 1;
+}
+
+static int is_valid_http_path(const char *p) {
+    if (!p || p[0] != '/') return 0;
+    for (; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c <= 0x20u || c >= 0x7Fu) return 0;
+    }
+    return 1;
+}
+
+static int has_header_ctl(const char *s) {
     if (!s) return 0;
     for (; *s; ++s) {
-        if (*s == '\r' || *s == '\n') return 1;
+        unsigned char c = (unsigned char)*s;
+        if ((c < 0x20u && c != '\t') || c == 0x7Fu) return 1;
     }
     return 0;
+}
+
+static int is_valid_extra_headers(const char *s) {
+    if (!s) return 1;
+    for (size_t i = 0; s[i]; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\r') {
+            if (s[i + 1] != '\n') return 0;
+            i++;
+        } else if (c == '\n') {
+            return 0;
+        } else if ((c < 0x20u && c != '\t') || c == 0x7Fu) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static int send_all(quaderno_transport_t *t, const void *buf, size_t len) {
@@ -82,6 +122,7 @@ static quaderno_ssize_t qr_fill(qreader_t *r) {
     return n;
 }
 
+/* Returns 0 on line, -1 on transport error/EOF, -2 on oversized line, -3 on OOM. */
 static int qr_readline(qreader_t *r, qbuf_t *line) {
     line->len = 0;
     line->err = 0;
@@ -99,10 +140,16 @@ static int qr_readline(qreader_t *r, qbuf_t *line) {
                 }
                 return 0;
             }
-            if (qbuf_append(line, &c, 1) != 0) return -1;
-            if (line->len > 65536) return -2;
+            if (line->len >= 65536u) return -2;
+            if (qbuf_append(line, &c, 1) != 0) return -3;
         }
     }
+}
+
+static qhttp_io_rc_t map_readline_err(int lrc, int streamed_any) {
+    if (lrc == -3) return QHTTP_IO_NOMEM;
+    if (lrc == -2) return QHTTP_IO_PROTO_ERR;
+    return streamed_any ? QHTTP_IO_MID_STREAM : QHTTP_IO_NET_ERR;
 }
 
 static int parse_content_length(const char *v, int64_t *out) {
@@ -136,7 +183,8 @@ static char *parse_set_cookie_value(const char *hdr_val) {
     const char *semi = strchr(hdr_val, ';');
     size_t clen = semi ? (size_t)(semi - hdr_val) : strlen(hdr_val);
     for (size_t i = 0; i < clen; ++i) {
-        if (hdr_val[i] == '\r' || hdr_val[i] == '\n') return NULL;
+        unsigned char c = (unsigned char)hdr_val[i];
+        if (c < 0x20u || c == 0x7Fu) return NULL;
     }
     char *out = malloc(clen + 1);
     if (!out) return NULL;
@@ -150,6 +198,22 @@ typedef struct {
     int     chunked;
 } qhttp_framing_t;
 
+static int parse_status_line(const char *s, int *status_out) {
+    if (!s) return -1;
+    if (strncmp(s, "HTTP/1.", 7) != 0) return -1;
+    if (s[7] != '0' && s[7] != '1') return -1;
+    if (s[8] != ' ') return -1;
+    if (!isdigit((unsigned char)s[9]) || !isdigit((unsigned char)s[10])
+        || !isdigit((unsigned char)s[11])) {
+        return -1;
+    }
+    if (s[12] != '\0' && s[12] != ' ') return -1;
+    int st = (s[9] - '0') * 100 + (s[10] - '0') * 10 + (s[11] - '0');
+    if (st < 100 || st > 599) return -1;
+    *status_out = st;
+    return 0;
+}
+
 static qhttp_io_rc_t read_http_headers(qreader_t *r, qhttp_resp_t *resp, qhttp_framing_t *framing) {
     framing->content_len = -1;
     framing->chunked = 0;
@@ -159,24 +223,37 @@ static qhttp_io_rc_t read_http_headers(qreader_t *r, qhttp_resp_t *resp, qhttp_f
     int lrc = qr_readline(r, &line);
     if (lrc != 0) {
         qbuf_free(&line);
-        return lrc == -2 ? QHTTP_IO_PROTO_ERR : QHTTP_IO_NET_ERR;
+        return map_readline_err(lrc, 0);
     }
 
-    const char *sp = strchr(line.data ? line.data : "", ' ');
-    if (!sp) { qbuf_free(&line); return QHTTP_IO_PROTO_ERR; }
-    resp->status = atoi(sp + 1);
+    if (parse_status_line(line.data, &resp->status) != 0) {
+        qbuf_free(&line);
+        return QHTTP_IO_PROTO_ERR;
+    }
 
+    size_t hdr_count = 0;
+    size_t hdr_bytes = line.len;
     while (1) {
         lrc = qr_readline(r, &line);
         if (lrc != 0) {
             qbuf_free(&line);
-            return lrc == -2 ? QHTTP_IO_PROTO_ERR : QHTTP_IO_NET_ERR;
+            return map_readline_err(lrc, 0);
         }
         if (line.len == 0) break;
+        hdr_count++;
+        hdr_bytes += line.len + 2u;
+        if (hdr_count > QHTTP_MAX_HEADERS || hdr_bytes > QHTTP_MAX_HEADER_BYTES) {
+            qbuf_free(&line);
+            return QHTTP_IO_PROTO_ERR;
+        }
         const char *hdr = line.data;
         if (ci_startswith(hdr, "Content-Length:")) {
             int64_t parsed = -1;
             if (parse_content_length(hdr + 15, &parsed) != 0) {
+                qbuf_free(&line);
+                return QHTTP_IO_PROTO_ERR;
+            }
+            if (framing->content_len >= 0 && framing->content_len != parsed) {
                 qbuf_free(&line);
                 return QHTTP_IO_PROTO_ERR;
             }
@@ -188,11 +265,12 @@ static qhttp_io_rc_t read_http_headers(qreader_t *r, qhttp_resp_t *resp, qhttp_f
         } else if (ci_startswith(hdr, "Set-Cookie:")) {
             char *cookie = parse_set_cookie_value(hdr + 11);
             if (cookie) {
-                free(resp->set_cookie);
+                q_free_secret_str(resp->set_cookie);
                 resp->set_cookie = cookie;
             }
         }
     }
+    q_cleanse(line.data, line.cap);
     qbuf_free(&line);
     return QHTTP_IO_OK;
 }
@@ -209,7 +287,7 @@ static qhttp_io_rc_t deliver_body_bytes(const uint8_t *data, size_t n, quaderno_
     if (!dst) return QHTTP_IO_OK;
     if (max_bytes > 0 && (n > max_bytes || dst->len > max_bytes - n))
         return QHTTP_IO_PROTO_ERR;
-    return qbuf_append(dst, data, n) == 0 ? QHTTP_IO_OK : QHTTP_IO_NET_ERR;
+    return qbuf_append(dst, data, n) == 0 ? QHTTP_IO_OK : QHTTP_IO_NOMEM;
 }
 
 static qhttp_io_rc_t qr_read_exact(qreader_t *r, size_t n, quaderno_write_cb cb, void *ud,
@@ -239,8 +317,7 @@ static qhttp_io_rc_t read_chunked_body(qreader_t *r, quaderno_write_cb cb, void 
     while (1) {
         int lrc = qr_readline(r, &line);
         if (lrc != 0) {
-            rc = (lrc == -2) ? QHTTP_IO_PROTO_ERR
-                             : (*streamed_any ? QHTTP_IO_MID_STREAM : QHTTP_IO_NET_ERR);
+            rc = map_readline_err(lrc, *streamed_any);
             break;
         }
         size_t csz = 0;
@@ -249,15 +326,30 @@ static qhttp_io_rc_t read_chunked_body(qreader_t *r, quaderno_write_cb cb, void 
             break;
         }
         if (csz == 0) {
-            while (qr_readline(r, &line) == 0 && line.len > 0) {}
+            size_t trailers = 0;
+            while (1) {
+                lrc = qr_readline(r, &line);
+                if (lrc != 0) {
+                    rc = map_readline_err(lrc, *streamed_any);
+                    break;
+                }
+                if (line.len == 0) break;
+                if (++trailers > QHTTP_MAX_TRAILERS) {
+                    rc = QHTTP_IO_PROTO_ERR;
+                    break;
+                }
+            }
             break;
         }
         rc = qr_read_exact(r, csz, cb, ud, dst, max_bytes, streamed_any);
         if (rc != QHTTP_IO_OK) break;
         lrc = qr_readline(r, &line);
         if (lrc != 0) {
-            rc = (lrc == -2) ? QHTTP_IO_PROTO_ERR
-                             : (*streamed_any ? QHTTP_IO_MID_STREAM : QHTTP_IO_NET_ERR);
+            rc = map_readline_err(lrc, *streamed_any);
+            break;
+        }
+        if (line.len != 0) {
+            rc = QHTTP_IO_PROTO_ERR;
             break;
         }
     }
@@ -292,23 +384,28 @@ static qhttp_io_rc_t read_http_response(quaderno_transport_t *t, quaderno_write_
 
     qhttp_framing_t framing;
     qhttp_io_rc_t rc = read_http_headers(&r, resp, &framing);
-    if (rc != QHTTP_IO_OK) return rc;
+    if (rc == QHTTP_IO_OK && resp->status != 204 && resp->status != 304) {
+        int is_2xx = (resp->status >= 200 && resp->status < 300);
+        quaderno_write_cb cb = is_2xx ? stream_cb : NULL;
+        qbuf_t *dst = cb ? NULL : &resp->body;
+        size_t body_cap = is_2xx ? max_body_bytes : QHTTP_MAX_ERR_BYTES;
+        int streamed_any = 0;
 
-    int is_2xx = (resp->status >= 200 && resp->status < 300);
-    quaderno_write_cb cb = is_2xx ? stream_cb : NULL;
-    qbuf_t *dst = cb ? NULL : &resp->body;
-    size_t body_cap = is_2xx ? max_body_bytes : QHTTP_MAX_ERR_BYTES;
-    int streamed_any = 0;
-
-    if (resp->status == 204 || resp->status == 304) return QHTTP_IO_OK;
-    if (framing.chunked) return read_chunked_body(&r, cb, stream_ud, dst, body_cap, &streamed_any);
-    if (framing.content_len >= 0) {
-        if ((uint64_t)framing.content_len > (uint64_t)SIZE_MAX) return QHTTP_IO_PROTO_ERR;
-        return qr_read_exact(&r, (size_t)framing.content_len, cb, stream_ud, dst,
-                             body_cap, &streamed_any);
+        if (framing.chunked) {
+            rc = read_chunked_body(&r, cb, stream_ud, dst, body_cap, &streamed_any);
+        } else if (framing.content_len >= 0) {
+            if ((uint64_t)framing.content_len > (uint64_t)SIZE_MAX)
+                rc = QHTTP_IO_PROTO_ERR;
+            else
+                rc = qr_read_exact(&r, (size_t)framing.content_len, cb, stream_ud, dst,
+                                   body_cap, &streamed_any);
+        } else {
+            resp->will_close = 1;
+            rc = read_eof_body(&r, cb, stream_ud, dst, body_cap, &streamed_any);
+        }
     }
-    resp->will_close = 1;
-    return read_eof_body(&r, cb, stream_ud, dst, body_cap, &streamed_any);
+    q_cleanse(r.buf, sizeof(r.buf));
+    return rc;
 }
 
 int qhttp_build_headers(qbuf_t *req, const char *method, const char *path,
@@ -316,9 +413,9 @@ int qhttp_build_headers(qbuf_t *req, const char *method, const char *path,
                         const char *content_type, size_t body_len,
                         const char *extra_headers) {
     qbuf_init(req);
-    if (!method || !method[0] || !path || !path[0]
-        || has_crlf(method) || has_crlf(path)
-        || has_crlf(cookie) || has_crlf(content_type)) {
+    if (!is_valid_http_method(method) || !is_valid_http_path(path)
+        || has_header_ctl(cookie) || has_header_ctl(content_type)
+        || !is_valid_extra_headers(extra_headers)) {
         return -2;
     }
     qbuf_append_fmt(req, "%s %s HTTP/1.1\r\n"
@@ -420,6 +517,9 @@ quaderno_err_t qhttp_reg_call_ex(quaderno_transport_t *transport, const char *ad
 
     if (io_rc != QHTTP_IO_OK) {
         qhttp_resp_free(resp_out);
+        if (io_rc == QHTTP_IO_NOMEM) {
+            return q_err_set(err, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
+        }
         if (io_rc == QHTTP_IO_PROTO_ERR) {
             return q_err_set(err, QUADERNO_ERR_PROTOCOL, 0, NULL,
                              "%s %s: malformed or oversized HTTP response", method, path);

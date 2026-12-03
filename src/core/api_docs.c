@@ -131,6 +131,7 @@ static int id_set_contains(const id_set_t *s, const char *id) {
 static int id_set_insert(id_set_t *s, const char *id) {
     if (!id) return 0;
     if (s->cap == 0 || (s->used + 1u) * 10u >= s->cap * 7u) {
+        if (s->cap > SIZE_MAX / (2u * sizeof(*s->slots))) return -1;
         size_t ncap = s->cap ? s->cap * 2u : 64u;
         if (id_set_grow(s, ncap) != 0) return -1;
     }
@@ -148,6 +149,7 @@ static int id_set_insert(id_set_t *s, const char *id) {
 static int entry_list_append(quaderno_entry_list_t *list, size_t *cap,
                              const quaderno_entry_t *entry) {
     if (list->count == *cap) {
+        if (*cap > SIZE_MAX / (2u * sizeof(*list->items))) return -1;
         size_t ncap = *cap ? *cap * 2u : 16u;
         quaderno_entry_t *ni = realloc(list->items, ncap * sizeof(*ni));
         if (!ni) return -1;
@@ -167,6 +169,10 @@ static quaderno_err_t ingest_entry_page(quaderno_t *dev, const qjson_val_t *arr,
     const qjson_val_t *elem;
     while ((elem = qjson_arr_iter_next(&it)) != NULL) {
         if (max_limit > 0 && out->count >= max_limit) break;
+        if (out->count >= Q_API_MAX_ENTRIES) {
+            return q_session_set_error(dev, QUADERNO_ERR_PROTOCOL, 200, NULL,
+                                       "entry list exceeded safety cap (%u)", Q_API_MAX_ENTRIES);
+        }
         quaderno_entry_t parsed;
         quaderno_err_t rc = parse_entry(dev, elem, &parsed);
         if (rc != QUADERNO_OK) return rc;
@@ -195,7 +201,7 @@ static quaderno_err_t fetch_paged_entries(quaderno_t *dev, const char *base_url,
     id_set_t seen = { NULL, 0, 0 };
     const char *sep = strchr(base_url, '?') ? "&" : "?";
 
-    while (1) {
+    for (size_t page_num = 0; page_num < Q_API_MAX_PAGES; ++page_num) {
         qbuf_t page;
         qbuf_init(&page);
         qbuf_append_fmt(&page, "%s%soffset=%zu&limit=500", base_url, sep, out->count);
@@ -237,18 +243,24 @@ static quaderno_err_t fetch_paged_entries(quaderno_t *dev, const char *base_url,
             return rc;
         }
         if (got == 0 || added == 0 || out->count >= out->total_count
-            || (max_limit > 0 && out->count >= max_limit))
-            break;
+            || (max_limit > 0 && out->count >= max_limit)) {
+            id_set_free(&seen);
+            return QUADERNO_OK;
+        }
     }
     id_set_free(&seen);
-    return QUADERNO_OK;
+    quaderno_entry_list_free(out);
+    return q_session_set_error(dev, QUADERNO_ERR_PROTOCOL, 200, NULL,
+                               "pagination exceeded safety cap (%u pages)", Q_API_MAX_PAGES);
 }
 
 /* --- Lookup, listing & search ------------------------------------------------- */
 
 quaderno_err_t quaderno_resolve(quaderno_t *dev, const char *path, int use_v2,
                                 quaderno_entry_t *out) {
-    if (!dev || !path || !out) return QUADERNO_ERR_INVALID_ARG;
+    if (out) memset(out, 0, sizeof(*out));
+    if (!dev || !path || !out)
+        return q_session_invalid_arg(dev, "quaderno_resolve: invalid arguments");
     size_t ncap = strlen(path) + 16u;
     char *norm = malloc(ncap);
     if (!norm) return q_session_set_error(dev, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
@@ -280,7 +292,9 @@ quaderno_err_t quaderno_resolve(quaderno_t *dev, const char *path, int use_v2,
 
 quaderno_err_t quaderno_resolve_ext_id(quaderno_t *dev, const char *ext_id,
                                        quaderno_entry_t *out) {
-    if (!dev || !ext_id || !out) return QUADERNO_ERR_INVALID_ARG;
+    if (out) memset(out, 0, sizeof(*out));
+    if (!dev || !ext_id || !out)
+        return q_session_invalid_arg(dev, "quaderno_resolve_ext_id: invalid arguments");
     qbuf_t url;
     qbuf_init(&url);
     qbuf_append_str(&url, "/resolve/entry/ext_id/");
@@ -301,7 +315,9 @@ quaderno_err_t quaderno_resolve_ext_id(quaderno_t *dev, const char *ext_id,
 
 quaderno_err_t quaderno_get_document(quaderno_t *dev, const char *doc_id, int use_v2,
                                      quaderno_entry_t *out) {
-    if (!dev || !doc_id || !out) return QUADERNO_ERR_INVALID_ARG;
+    if (out) memset(out, 0, sizeof(*out));
+    if (!dev || !doc_id || !out)
+        return q_session_invalid_arg(dev, "quaderno_get_document: invalid arguments");
     qbuf_t url;
     qbuf_init(&url);
     qbuf_append_str(&url, use_v2 ? "/documents2/" : "/documents/");
@@ -322,7 +338,9 @@ quaderno_err_t quaderno_get_document(quaderno_t *dev, const char *doc_id, int us
 
 quaderno_err_t quaderno_get_folder(quaderno_t *dev, const char *folder_id, int use_v2,
                                    quaderno_entry_t *out) {
-    if (!dev || !folder_id || !out) return QUADERNO_ERR_INVALID_ARG;
+    if (out) memset(out, 0, sizeof(*out));
+    if (!dev || !folder_id || !out)
+        return q_session_invalid_arg(dev, "quaderno_get_folder: invalid arguments");
     qbuf_t url;
     qbuf_init(&url);
     qbuf_append_str(&url, use_v2 ? "/folders2/" : "/folders/");
@@ -344,7 +362,9 @@ quaderno_err_t quaderno_get_folder(quaderno_t *dev, const char *folder_id, int u
 quaderno_err_t quaderno_list_folder(quaderno_t *dev, const char *folder_id, int use_v2,
                                     const char *order_type, const char *fields,
                                     quaderno_entry_list_t *out) {
-    if (!dev || !folder_id || !out) return QUADERNO_ERR_INVALID_ARG;
+    if (out) memset(out, 0, sizeof(*out));
+    if (!dev || !folder_id || !out)
+        return q_session_invalid_arg(dev, "quaderno_list_folder: invalid arguments");
     qbuf_t url;
     qbuf_init(&url);
     qbuf_append_str(&url, "/folders/");
@@ -371,7 +391,9 @@ quaderno_err_t quaderno_list_folder(quaderno_t *dev, const char *folder_id, int 
 quaderno_err_t quaderno_search(quaderno_t *dev, const char *keyword,
                                const quaderno_search_opts_t *raw_opts,
                                quaderno_entry_list_t *out) {
-    if (!dev || !keyword || !out) return QUADERNO_ERR_INVALID_ARG;
+    if (out) memset(out, 0, sizeof(*out));
+    if (!dev || !keyword || !out)
+        return q_session_invalid_arg(dev, "quaderno_search: invalid arguments");
     quaderno_search_opts_t opts;
     if (q_read_extensible_opts(raw_opts, raw_opts ? raw_opts->struct_size : 0,
                                &opts, sizeof(opts)) != QUADERNO_OK) {
@@ -417,7 +439,8 @@ quaderno_err_t quaderno_search(quaderno_t *dev, const char *keyword,
 quaderno_err_t quaderno_download(quaderno_t *dev, const char *doc_id,
                                  int64_t range_start, int64_t range_end,
                                  quaderno_write_cb cb, void *userdata, int64_t *bytes_out) {
-    if (!dev || !doc_id) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !doc_id)
+        return q_session_invalid_arg(dev, "quaderno_download: invalid arguments");
     qbuf_t url;
     qbuf_init(&url);
     qbuf_append_str(&url, "/documents/");
@@ -438,8 +461,9 @@ static quaderno_err_t upload_stream_internal(quaderno_t *dev, const char *parent
                                              int64_t total_bytes, quaderno_read_cb cb,
                                              void *userdata, FILE *seek_file,
                                              char *doc_id_out, size_t doc_id_cap) {
-    if (!dev || !parent_folder_id || !file_name || !cb || total_bytes < 0)
-        return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !parent_folder_id || !file_name || !cb || total_bytes < 0
+        || (doc_id_out && doc_id_cap == 0))
+        return q_session_invalid_arg(dev, "quaderno_upload: invalid arguments");
 
     qbuf_t body;
     qbuf_init(&body);
@@ -517,7 +541,9 @@ quaderno_err_t quaderno_upload_file(quaderno_t *dev, const char *parent_folder_i
                                     const char *file_name, const char *ext_id,
                                     const char *local_path,
                                     char *doc_id_out, size_t doc_id_cap) {
-    if (!dev || !local_path) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !parent_folder_id || !file_name || !local_path
+        || (doc_id_out && doc_id_cap == 0))
+        return q_session_invalid_arg(dev, "quaderno_upload_file: invalid arguments");
     FILE *f = NULL;
     int64_t sz = 0;
     if (q_transfer_open_file(local_path, &f, &sz) != 0)
@@ -532,7 +558,9 @@ quaderno_err_t quaderno_upload_file(quaderno_t *dev, const char *parent_folder_i
 quaderno_err_t quaderno_replace_file(quaderno_t *dev, const char *doc_id,
                                      const char *local_path, const char *target_revision,
                                      const char *file_hash, quaderno_upload_result_t *out) {
-    if (!dev || !doc_id || !local_path) return QUADERNO_ERR_INVALID_ARG;
+    if (out) memset(out, 0, sizeof(*out));
+    if (!dev || !doc_id || !local_path)
+        return q_session_invalid_arg(dev, "quaderno_replace_file: invalid arguments");
     FILE *f = NULL;
     int64_t sz = 0;
     if (q_transfer_open_file(local_path, &f, &sz) != 0)
@@ -571,7 +599,8 @@ quaderno_err_t quaderno_replace_file(quaderno_t *dev, const char *doc_id,
 quaderno_err_t quaderno_update_document(quaderno_t *dev, const char *doc_id,
                                         const char *file_name, const char *parent_folder_id,
                                         const char *ext_id) {
-    if (!dev || !doc_id) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !doc_id)
+        return q_session_invalid_arg(dev, "quaderno_update_document: invalid arguments");
     qbuf_t url, body;
     qbuf_init(&url);
     qbuf_init(&body);
@@ -607,7 +636,9 @@ quaderno_err_t quaderno_update_document(quaderno_t *dev, const char *doc_id,
 quaderno_err_t quaderno_copy_document(quaderno_t *dev, const char *doc_id,
                                       const char *parent_folder_id, const char *file_name,
                                       char *new_doc_id_out, size_t new_doc_id_cap) {
-    if (!dev || !doc_id || !parent_folder_id || !file_name) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !doc_id || !parent_folder_id || !file_name
+        || (new_doc_id_out && new_doc_id_cap == 0))
+        return q_session_invalid_arg(dev, "quaderno_copy_document: invalid arguments");
     qbuf_t url, body;
     qbuf_init(&url);
     qbuf_init(&body);
@@ -638,7 +669,8 @@ quaderno_err_t quaderno_copy_document(quaderno_t *dev, const char *doc_id,
 
 quaderno_err_t quaderno_delete_document(quaderno_t *dev, const char *doc_id,
                                         const char *target_revision) {
-    if (!dev || !doc_id) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !doc_id)
+        return q_session_invalid_arg(dev, "quaderno_delete_document: invalid arguments");
     qbuf_t url, body;
     qbuf_init(&url);
     qbuf_init(&body);
@@ -664,7 +696,9 @@ quaderno_err_t quaderno_delete_document(quaderno_t *dev, const char *doc_id,
 quaderno_err_t quaderno_create_folder(quaderno_t *dev, const char *parent_folder_id,
                                       const char *folder_name, const char *ext_id,
                                       char *folder_id_out, size_t folder_id_cap) {
-    if (!dev || !parent_folder_id || !folder_name) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !parent_folder_id || !folder_name
+        || (folder_id_out && folder_id_cap == 0))
+        return q_session_invalid_arg(dev, "quaderno_create_folder: invalid arguments");
     qbuf_t body;
     qbuf_init(&body);
     qbuf_append_str(&body, "{\"parent_folder_id\":");
@@ -696,7 +730,8 @@ quaderno_err_t quaderno_create_folder(quaderno_t *dev, const char *parent_folder
 quaderno_err_t quaderno_update_folder(quaderno_t *dev, const char *folder_id,
                                       const char *folder_name, const char *parent_folder_id,
                                       const char *ext_id) {
-    if (!dev || !folder_id) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !folder_id)
+        return q_session_invalid_arg(dev, "quaderno_update_folder: invalid arguments");
     qbuf_t url, body;
     qbuf_init(&url);
     qbuf_init(&body);
@@ -730,7 +765,8 @@ quaderno_err_t quaderno_update_folder(quaderno_t *dev, const char *folder_id,
 }
 
 quaderno_err_t quaderno_delete_folder(quaderno_t *dev, const char *folder_id, int force) {
-    if (!dev || !folder_id) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !folder_id)
+        return q_session_invalid_arg(dev, "quaderno_delete_folder: invalid arguments");
     qbuf_t url;
     qbuf_init(&url);
     qbuf_append_str(&url, "/folders/");
@@ -748,7 +784,8 @@ quaderno_err_t quaderno_delete_folder(quaderno_t *dev, const char *folder_id, in
 quaderno_err_t quaderno_download_annotation(quaderno_t *dev, const char *doc_id, int page,
                                             quaderno_write_cb cb, void *userdata,
                                             int64_t *bytes_out) {
-    if (!dev || !doc_id || page <= 0) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !doc_id || page <= 0)
+        return q_session_invalid_arg(dev, "quaderno_download_annotation: invalid arguments");
     qbuf_t url;
     qbuf_init(&url);
     qbuf_append_str(&url, "/documents/");
@@ -764,7 +801,8 @@ quaderno_err_t quaderno_download_annotation(quaderno_t *dev, const char *doc_id,
 }
 
 quaderno_err_t quaderno_get_attribute_json(quaderno_t *dev, const char *doc_id, char **json_out) {
-    if (!dev || !doc_id) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !doc_id)
+        return q_session_invalid_arg(dev, "quaderno_get_attribute_json: invalid arguments");
     qbuf_t url;
     qbuf_init(&url);
     qbuf_append_str(&url, "/documents/");
@@ -780,7 +818,8 @@ quaderno_err_t quaderno_get_attribute_json(quaderno_t *dev, const char *doc_id, 
 }
 
 quaderno_err_t quaderno_set_attribute_json(quaderno_t *dev, const char *doc_id, const char *json) {
-    if (!dev || !doc_id || !json) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !doc_id || !json)
+        return q_session_invalid_arg(dev, "quaderno_set_attribute_json: invalid arguments");
     qbuf_t url;
     qbuf_init(&url);
     qbuf_append_str(&url, "/documents/");
@@ -796,7 +835,8 @@ quaderno_err_t quaderno_set_attribute_json(quaderno_t *dev, const char *doc_id, 
 }
 
 quaderno_err_t quaderno_delete_attribute(quaderno_t *dev, const char *doc_id) {
-    if (!dev || !doc_id) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !doc_id)
+        return q_session_invalid_arg(dev, "quaderno_delete_attribute: invalid arguments");
     qbuf_t url;
     qbuf_init(&url);
     qbuf_append_str(&url, "/documents/");

@@ -291,7 +291,10 @@ int qjson_int64(const qjson_val_t *obj, const char *key, int64_t *out) {
         return 0;
     }
     if (yyjson_is_real(v)) {
-        *out = (int64_t)yyjson_get_real(v);
+        double d = yyjson_get_real(v);
+        if (d != d || d < -9223372036854775808.0 || d >= 9223372036854775808.0)
+            return -1;
+        *out = (int64_t)d;
         return 0;
     }
     if (yyjson_is_str(v)) {
@@ -422,15 +425,19 @@ int quaderno_safe_local_name(const char *name) {
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return 0;
     size_t len = strlen(name);
     for (size_t i = 0; i < len; ++i) {
-        if (name[i] == '/' || name[i] == '\\') return 0;
+        unsigned char c = (unsigned char)name[i];
+        if (c < 0x20u || c == 0x7Fu || c == '/' || c == '\\') return 0;
     }
 #if defined(_WIN32)
-    if (strchr(name, ':') != NULL) return 0;
+    for (size_t i = 0; i < len; ++i) {
+        char c = name[i];
+        if (c == ':' || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*')
+            return 0;
+    }
     if (name[len - 1] == ' ' || name[len - 1] == '.') return 0;
-    size_t end = len;
-    while (end > 0 && (name[end - 1] == ' ' || name[end - 1] == '.')) end--;
     size_t stem_len = 0;
-    while (stem_len < end && name[stem_len] != '.') stem_len++;
+    while (stem_len < len && name[stem_len] != '.') stem_len++;
+    while (stem_len > 0 && name[stem_len - 1] == ' ') stem_len--;
     if (stem_len >= 3 && stem_len <= 4) {
         char low[5];
         for (size_t i = 0; i < stem_len; ++i) {
@@ -441,12 +448,18 @@ int quaderno_safe_local_name(const char *name) {
         if (strcmp(low, "con") == 0 || strcmp(low, "prn") == 0
             || strcmp(low, "aux") == 0 || strcmp(low, "nul") == 0)
             return 0;
-        if (stem_len == 4 && low[3] >= '1' && low[3] <= '9'
+        if (stem_len == 4 && low[3] >= '0' && low[3] <= '9'
             && (memcmp(low, "com", 3) == 0 || memcmp(low, "lpt", 3) == 0))
             return 0;
     }
 #endif
     return 1;
+}
+
+static int is_bidi_or_line_sep(uint32_t cp) {
+    return (cp == 0x200Eu || cp == 0x200Fu
+            || (cp >= 0x2028u && cp <= 0x202Eu)
+            || (cp >= 0x2066u && cp <= 0x2069u));
 }
 
 quaderno_err_t quaderno_sanitize_terminal(const char *text, char *out, size_t out_cap) {
@@ -464,11 +477,56 @@ quaderno_err_t quaderno_sanitize_terminal(const char *text, char *out, size_t ou
         } else if (c < 0x20u || c == 0x7Fu) {
             qbuf_append_fmt(&b, "\\x%02x", (unsigned)c);
             i += 1;
-        } else if (c == 0xC2u && i + 1 < len && p[i + 1] >= 0x80u && p[i + 1] <= 0x9Fu) {
-            qbuf_append_fmt(&b, "\\x%02x", (unsigned)p[i + 1]);
-            i += 2;
-        } else {
+        } else if (c < 0x80u) {
             qbuf_append(&b, &c, 1);
+            i += 1;
+        } else if ((c & 0xE0u) == 0xC0u && i + 1 < len && (p[i + 1] & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(p[i + 1] & 0x3Fu);
+            if (cp >= 0x80u && cp <= 0x9Fu) {
+                qbuf_append_fmt(&b, "\\x%02x", (unsigned)cp);
+                i += 2;
+            } else if (cp == 0x061Cu) {
+                qbuf_append_fmt(&b, "\\u%04x", (unsigned)cp);
+                i += 2;
+            } else if (cp >= 0xA0u) {
+                qbuf_append(&b, p + i, 2);
+                i += 2;
+            } else {
+                qbuf_append_fmt(&b, "\\x%02x", (unsigned)c);
+                i += 1;
+            }
+        } else if ((c & 0xF0u) == 0xE0u && i + 2 < len
+                   && (p[i + 1] & 0xC0u) == 0x80u && (p[i + 2] & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(c & 0x0Fu) << 12)
+                        | ((uint32_t)(p[i + 1] & 0x3Fu) << 6)
+                        | (uint32_t)(p[i + 2] & 0x3Fu);
+            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+                qbuf_append_fmt(&b, "\\x%02x", (unsigned)c);
+                i += 1;
+            } else if (is_bidi_or_line_sep(cp)) {
+                qbuf_append_fmt(&b, "\\u%04x", (unsigned)cp);
+                i += 3;
+            } else {
+                qbuf_append(&b, p + i, 3);
+                i += 3;
+            }
+        } else if ((c & 0xF8u) == 0xF0u && i + 3 < len
+                   && (p[i + 1] & 0xC0u) == 0x80u && (p[i + 2] & 0xC0u) == 0x80u
+                   && (p[i + 3] & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(c & 0x07u) << 18)
+                        | ((uint32_t)(p[i + 1] & 0x3Fu) << 12)
+                        | ((uint32_t)(p[i + 2] & 0x3Fu) << 6)
+                        | (uint32_t)(p[i + 3] & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                qbuf_append(&b, p + i, 4);
+                i += 4;
+            } else {
+                qbuf_append_fmt(&b, "\\x%02x", (unsigned)c);
+                i += 1;
+            }
+        } else {
+            /* Invalid/stray UTF-8 byte (including raw 8-bit C1 0x80..0x9F) */
+            qbuf_append_fmt(&b, "\\x%02x", (unsigned)c);
             i += 1;
         }
     }

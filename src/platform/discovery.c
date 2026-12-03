@@ -118,50 +118,65 @@ static int try_cached_wifi(const char *cached_addr, const char *serial_hint,
 
 static quaderno_err_t discover_wifi(const quaderno_discover_opts_t *opts,
                                     char *addr_out, size_t addr_cap,
-                                    char *err_out, size_t err_cap) {
+                                    char *err_out, size_t err_cap,
+                                    q_discover_detail_t *detail_out) {
+    if (detail_out) *detail_out = Q_DISC_DETAIL_NONE;
     if (opts->cached_wifi_addr && opts->cached_wifi_addr[0]
         && try_cached_wifi(opts->cached_wifi_addr, opts->serial_hint,
                            opts->pinned_cert_der, opts->pinned_cert_len)) {
-        return q_copy_cstr(opts->cached_wifi_addr, addr_out, addr_cap);
+        quaderno_err_t crc = q_copy_cstr(opts->cached_wifi_addr, addr_out, addr_cap);
+        if (crc != QUADERNO_OK)
+            q_strlcpy(err_out, "address buffer too small", err_cap);
+        return crc;
     }
     int timeout_ms = opts->timeout_ms > 0 ? opts->timeout_ms : Q_MDNS_DISCOVER_TIMEOUT_MS;
-    if (opts->pinned_cert_der && opts->pinned_cert_len > 0) {
-        return q_mdns_discover_ex(opts->serial_hint, opts->pinned_cert_der, opts->pinned_cert_len,
-                                  addr_out, addr_cap, timeout_ms, err_out, err_cap);
+    /* Always dispatch through the pluggable mDNS vtable (pinned or unpinned) */
+    quaderno_discovery_t *m = quaderno_discovery_mdns_new_pinned(opts->pinned_cert_der,
+                                                                 opts->pinned_cert_len);
+    if (!m) {
+        q_strlcpy(err_out, "out of memory", err_cap);
+        return QUADERNO_ERR_NOMEM;
     }
-    /* Dispatch through the pluggable mDNS vtable when unpinned */
-    quaderno_discovery_t *m = quaderno_discovery_mdns_new();
-    if (!m) return QUADERNO_ERR_NOMEM;
     quaderno_err_t rc = m->discover(m->ctx, opts->serial_hint, addr_out, addr_cap,
                                     timeout_ms, err_out, err_cap);
+    if (detail_out) *detail_out = q_mdns_last_detail(m);
     m->destroy(m->ctx);
     return rc;
 }
 
 static quaderno_err_t discover_usb(const quaderno_discover_opts_t *opts,
                                    char *addr_out, size_t addr_cap,
-                                   char *err_out, size_t err_cap) {
+                                   char *err_out, size_t err_cap,
+                                   q_discover_detail_t *detail_out) {
+    if (detail_out) *detail_out = Q_DISC_DETAIL_NONE;
     quaderno_discovery_t *u = quaderno_discovery_usb_new();
-    if (!u) return QUADERNO_ERR_NOMEM;
+    if (!u) {
+        q_strlcpy(err_out, "out of memory", err_cap);
+        return QUADERNO_ERR_NOMEM;
+    }
     quaderno_err_t rc = u->discover(u->ctx, opts->serial_hint, addr_out, addr_cap,
                                     opts->timeout_ms > 0 ? opts->timeout_ms : Q_USB_SWITCH_TIMEOUT_MS,
                                     err_out, err_cap);
+    if (detail_out) *detail_out = q_usb_last_detail(u);
     u->destroy(u->ctx);
     return rc;
 }
 
-static quaderno_err_t format_auto_discovery_error(quaderno_err_t wifi_rc, const char *usb_err,
+static quaderno_err_t format_auto_discovery_error(quaderno_err_t wifi_rc,
+                                                  q_discover_detail_t usb_detail,
+                                                  q_discover_detail_t wifi_detail,
+                                                  const char *usb_err,
                                                   const char *wifi_err, char *err_out,
                                                   size_t err_cap) {
     if (wifi_rc == QUADERNO_ERR_UNREACHABLE || wifi_rc == QUADERNO_ERR_BUFFER_TOO_SMALL) {
         q_strlcpy(err_out, wifi_err, err_cap);
         return wifi_rc;
     }
-    if (strstr(wifi_err, "isn't the one") || strstr(wifi_err, "QUADERNOs on Wi-Fi")) {
+    if (wifi_detail == Q_DISC_DETAIL_SERIAL_MISMATCH || wifi_detail == Q_DISC_DETAIL_AMBIGUOUS) {
         q_strlcpy(err_out, wifi_err, err_cap);
         return QUADERNO_ERR_DEVICE_NOT_FOUND;
     }
-    if (strstr(usb_err, "isn't the one") || strstr(usb_err, "QUADERNOs on USB")) {
+    if (usb_detail == Q_DISC_DETAIL_SERIAL_MISMATCH || usb_detail == Q_DISC_DETAIL_AMBIGUOUS) {
         q_strlcpy(err_out, usb_err, err_cap);
         return QUADERNO_ERR_DEVICE_NOT_FOUND;
     }
@@ -186,6 +201,15 @@ quaderno_err_t quaderno_discover_ex(const quaderno_discover_opts_t *raw_opts,
         q_strlcpy(err_out, "QUADERNO_CONN_DIRECT requires an explicit addr", err_cap);
         return QUADERNO_ERR_INVALID_ARG;
     }
+    if (opts.mode != QUADERNO_CONN_AUTO && opts.mode != QUADERNO_CONN_USB
+        && opts.mode != QUADERNO_CONN_MDNS) {
+        q_strlcpy(err_out, "invalid discovery mode", err_cap);
+        return QUADERNO_ERR_INVALID_ARG;
+    }
+    if (!opts.pinned_cert_der && opts.pinned_cert_len > 0) {
+        q_strlcpy(err_out, "pinned_cert_der is NULL with non-zero pinned_cert_len", err_cap);
+        return QUADERNO_ERR_INVALID_ARG;
+    }
 
     /* Pluggable custom discovery backend takes precedence when supplied */
     if (opts.discovery && opts.discovery->discover) {
@@ -195,8 +219,10 @@ quaderno_err_t quaderno_discover_ex(const quaderno_discover_opts_t *raw_opts,
     }
 
     char usb_err[200] = { 0 };
+    q_discover_detail_t usb_detail = Q_DISC_DETAIL_NONE;
     if (opts.mode == QUADERNO_CONN_AUTO || opts.mode == QUADERNO_CONN_USB) {
-        quaderno_err_t usb_rc = discover_usb(&opts, addr_out, addr_cap, usb_err, sizeof(usb_err));
+        quaderno_err_t usb_rc = discover_usb(&opts, addr_out, addr_cap,
+                                             usb_err, sizeof(usb_err), &usb_detail);
         if (usb_rc == QUADERNO_OK) return QUADERNO_OK;
         if (opts.mode == QUADERNO_CONN_USB) {
             q_strlcpy(err_out, usb_err[0] ? usb_err : "USB discovery failed", err_cap);
@@ -210,9 +236,11 @@ quaderno_err_t quaderno_discover_ex(const quaderno_discover_opts_t *raw_opts,
     }
 
     char wifi_err[200] = { 0 };
+    q_discover_detail_t wifi_detail = Q_DISC_DETAIL_NONE;
     quaderno_err_t wifi_rc = QUADERNO_ERR_DEVICE_NOT_FOUND;
     if (opts.mode == QUADERNO_CONN_AUTO || opts.mode == QUADERNO_CONN_MDNS) {
-        wifi_rc = discover_wifi(&opts, addr_out, addr_cap, wifi_err, sizeof(wifi_err));
+        wifi_rc = discover_wifi(&opts, addr_out, addr_cap,
+                                wifi_err, sizeof(wifi_err), &wifi_detail);
         if (wifi_rc == QUADERNO_OK) return QUADERNO_OK;
         if (opts.mode == QUADERNO_CONN_MDNS) {
             q_strlcpy(err_out, wifi_err[0] ? wifi_err : "Wi-Fi mDNS discovery failed", err_cap);
@@ -220,5 +248,6 @@ quaderno_err_t quaderno_discover_ex(const quaderno_discover_opts_t *raw_opts,
         }
     }
 
-    return format_auto_discovery_error(wifi_rc, usb_err, wifi_err, err_out, err_cap);
+    return format_auto_discovery_error(wifi_rc, usb_detail, wifi_detail,
+                                       usb_err, wifi_err, err_out, err_cap);
 }

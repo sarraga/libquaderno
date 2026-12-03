@@ -5,6 +5,40 @@ All notable changes to `libquaderno` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-03
+
+Security, reliability, and encapsulation hardening release (additive ABI compatible with `SOVERSION 2`).
+
+### Added
+- **Pinned mDNS discovery factory (`include/quaderno_transport.h`)**:
+  - `quaderno_discovery_mdns_new_pinned(pinned_der, pinned_len)` constructs an mDNS discovery backend that verifies the peer X.509 DER certificate on port `8443`, eliminating the vtable bypass when `quaderno_discover_ex()` runs with a pinned cert.
+- **Credentials inspection API (`include/quaderno.h`, `include/quaderno.hpp`)**:
+  - `quaderno_creds_info_t`, `quaderno_creds_inspect()`, `quaderno_creds_info_free()`, and C++ `quaderno::CredsInfo` / `quaderno::inspect_credentials()` let clients inspect credential presence, serial, cached Wi-Fi address, and pinned certificate DER without knowing raw on-disk `.dat`/`.bin` filenames.
+
+### Security
+- **Fail-closed pairing certificate verification & verify-before-save (`src/core/pairing.c`)**:
+  - `quaderno_register()` now fails closed with `QUADERNO_ERR_CERT` (before posting `/register`) if the tablet omits or returns a malformed X.509 certificate.
+  - `quaderno_pair()` now verifies HTTPS `:8443` authentication and TLS certificate pinning in memory **before** persisting credentials to disk, so a failed verification never clobbers existing working credentials.
+- **HTTP/1.1 framing & request-line hardening (`src/core/http.c`)**:
+  - Reject whitespace/CTLs in HTTP methods/paths/headers, enforce `path[0] == '/'`, enforce strict `HTTP/1.[01] [1-5][0-9][0-9]` status lines, cap header count (`256`), header block size (`128 KiB`), and trailers (`64`), reject conflicting duplicate `Content-Length` headers, and validate chunked `\r\n` terminators.
+  - Cleanse `Set-Cookie` headers, `Cookie:` request headers, response line buffers, and AES-CBC wrap/unwrap tags/BIOs via `OPENSSL_cleanse()`.
+- **TLS cipher policy & DH constant-time hardening (`src/transport/transport_openssl.c`, `src/core/crypto.c`)**:
+  - Explicitly exclude weak/null ciphers (`DEFAULT:!aNULL:!eNULL:!MD5:!DES:!RC4:!EXPORT`), mark DH private exponents with `BN_FLG_CONSTTIME`, fail closed on CSPRNG UUID generation (`q_crypto_uuid4()`), and guard OpenSSL `int` length casts against `INT_MAX`.
+- **Shell completion, terminal, & filesystem safety (`completions/qd.bash`, `src/core/json.c`, `src/platform/paths.c`, `examples/quaderno_cli/`)**:
+  - Escape single quotes in `completions/qd.bash` (`'${line//\'/\'\\\'\'}`) and filter control/newline characters in `qd __complete`.
+  - Expand `quaderno_sanitize_terminal()` to escape UTF-8 C1, raw stray 8-bit C1, and Unicode BiDi/line-separator controls (`U+202A`–`U+202E`, `U+2066`–`U+2069`, `U+200E`/`U+200F`, `U+061C`, `U+2028`/`U+2029`), and sanitize all device strings and error messages in `qd`.
+  - Use `lstat()` in `q_mkdir_p()` (rejecting symlinks before `chmod`), `FD_CLOEXEC` + `fsync()` in `q_write_file_secure()` (and `GetTempFileNameA` on Windows), skip symlinks in `qd put -r`, and reject C0/DEL + Windows illegal characters/reserved names in `quaderno_safe_local_name()`.
+- **mDNS & pagination bounds (`src/transport/mdns_udp.c`, `src/transport/mdns_platform.c`, `src/core/api_docs.c`, `include/quaderno.hpp`)**:
+  - Bound PTR/SRV DNS target names within `rdlen`, reject `\000` in Avahi unescaping, cap folder/search pagination (`1000` pages / `100,000` entries), and replace recursive `quaderno::Device::walk()` with an iterative stack-bounded traversal.
+
+### Fixed
+- **macOS IOKit iterator leak (`src/platform/usb_macos.c`)**: fixed `while (count < cap && (entry = IOIteratorNext(iter)) != 0)` so the last iterated `io_registry_entry_t` is never leaked when `cap` is reached.
+- **Error-contract & OOM consistency**:
+  - Zero-initialize all C out-structs upfront (`api_docs.c`, `api_viewer.c`, `api_system.c`), record `dev->last_error` on every `QUADERNO_ERR_INVALID_ARG` return, verify `e->code == rc` in `quaderno::Device::check()`, separate `QHTTP_IO_NOMEM` from `UNREACHABLE`, and check `qbuf_ok()` on all path/credential buffers.
+  - Replace English `strstr()` error scraping in `discovery.c` with structured `q_discover_detail_t` from USB/mDNS backends.
+  - Fix Windows `InitOnceExecuteOnce` Winsock init, `RegQueryValueExA` NUL termination & `COM` port validation, POSIX `FD_CLOEXEC`/`O_CLOEXEC`/`EINTR` handling, guarded `SSL_shutdown()`, single overall connect deadline across `addrinfo` entries, and Linux Avahi `EAGAIN`/truncation handling.
+  - Replace `qd`'s minimal sync-state string parser with full RFC 8259 `\uXXXX` + surrogate-pair decoding, preserve `--` end-of-options across all `qd` subcommands, add strict integer parsing for `-p` / `PAGE`, restore `termios` on `SIGINT` in `read_secret()`, and remove nonexistent `--name` from `certs` bash completion.
+
 ## [2.0.0] - 2026-11-27
 
 Major architectural, correctness, and ABI cleanup (`SOVERSION 2`).

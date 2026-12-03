@@ -18,9 +18,22 @@
 #if defined(_WIN32)
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
+#  include <windows.h>
    typedef SOCKET qsock_t;
 #  define QSOCK_INVALID INVALID_SOCKET
 #  define qsock_close(s) closesocket(s)
+
+static INIT_ONCE g_wsa_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK wsa_init_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    WSADATA wd;
+    return WSAStartup(MAKEWORD(2, 2), &wd) == 0 ? TRUE : FALSE;
+}
+
+void q_ensure_winsock(void) {
+    (void)InitOnceExecuteOnce(&g_wsa_once, wsa_init_once, NULL, NULL);
+}
 #else
 #  include <sys/types.h>
 #  include <errno.h>
@@ -34,6 +47,8 @@
    typedef int qsock_t;
 #  define QSOCK_INVALID (-1)
 #  define qsock_close(s) close(s)
+
+void q_ensure_winsock(void) {}
 #endif
 
 /* Embed quaderno_transport_t as the first member so a single calloc/free owns
@@ -43,7 +58,17 @@ typedef struct {
     qsock_t              fd;
     SSL_CTX             *ssl_ctx;
     SSL                 *ssl;
+    int                  io_failed;
 } openssl_ctx_t;
+
+static void set_cloexec(qsock_t fd) {
+#if !defined(_WIN32) && defined(FD_CLOEXEC)
+    int fl = fcntl(fd, F_GETFD, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+#else
+    (void)fd;
+#endif
+}
 
 static void set_timeouts(qsock_t fd, int timeout_ms) {
     if (timeout_ms <= 0) return;
@@ -74,7 +99,7 @@ static void ossl_close(void *vctx) {
     if (!c) return;
     if (c->ssl) {
         /* Only attempt TLS close_notify if socket didn't already fatal-error */
-        if (SSL_get_shutdown(c->ssl) == 0) {
+        if (!c->io_failed && SSL_get_shutdown(c->ssl) == 0) {
             (void)SSL_shutdown(c->ssl);
         }
         SSL_free(c->ssl);
@@ -84,6 +109,7 @@ static void ossl_close(void *vctx) {
         qsock_close(c->fd);
         c->fd = QSOCK_INVALID;
     }
+    c->io_failed = 0;
 }
 
 static int connect_with_timeout(qsock_t fd, const struct sockaddr *sa, int salen, int timeout_ms) {
@@ -161,12 +187,20 @@ static qsock_t dial_tcp(const char *host, uint16_t port, int timeout_ms) {
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(bare, port_s, &hints, &res) != 0 || !res) return QSOCK_INVALID;
 
+    int64_t deadline = timeout_ms > 0 ? (q_now_ms() + timeout_ms) : 0;
     qsock_t fd = QSOCK_INVALID;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        int step_ms = timeout_ms;
+        if (timeout_ms > 0) {
+            int64_t rem = deadline - q_now_ms();
+            if (rem <= 0) break;
+            step_ms = (int)rem;
+        }
         fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd == QSOCK_INVALID) continue;
+        set_cloexec(fd);
         disable_sigpipe(fd);
-        if (connect_with_timeout(fd, ai->ai_addr, (int)ai->ai_addrlen, timeout_ms) == 0) {
+        if (connect_with_timeout(fd, ai->ai_addr, (int)ai->ai_addrlen, step_ms) == 0) {
             set_timeouts(fd, timeout_ms);
             break;
         }
@@ -191,25 +225,26 @@ static int nosigpipe_fd(BIO *b) {
 static int nosigpipe_sock_write(BIO *b, const char *in, int inl) {
     int fd = nosigpipe_fd(b);
     if (fd < 0 || !in || inl <= 0) return -1;
-    errno = 0;
-    ssize_t ret = send(fd, in, (size_t)inl, MSG_NOSIGNAL);
+    ssize_t ret;
+    do {
+        errno = 0;
+        ret = send(fd, in, (size_t)inl, MSG_NOSIGNAL);
+    } while (ret < 0 && errno == EINTR);
     BIO_clear_retry_flags(b);
-    if (ret <= 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
-        BIO_set_retry_write(b);
-    }
     return (int)ret;
 }
 
 static int nosigpipe_sock_read(BIO *b, char *out, int outl) {
     int fd = nosigpipe_fd(b);
     if (fd < 0 || !out || outl <= 0) return -1;
-    errno = 0;
-    ssize_t ret = recv(fd, out, (size_t)outl, 0);
+    ssize_t ret;
+    do {
+        errno = 0;
+        ret = recv(fd, out, (size_t)outl, 0);
+    } while (ret < 0 && errno == EINTR);
     BIO_clear_retry_flags(b);
     if (ret == 0) {
         BIO_set_flags(b, BIO_FLAGS_IN_EOF);
-    } else if (ret < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
-        BIO_set_retry_read(b);
     }
     return (int)ret;
 }
@@ -275,9 +310,16 @@ static int setup_tls_session(openssl_ctx_t *c) {
         if (!c->ssl_ctx) return -1;
         SSL_CTX_set_min_proto_version(c->ssl_ctx, TLS1_2_VERSION);
         SSL_CTX_set_verify(c->ssl_ctx, SSL_VERIFY_NONE, NULL);
+        SSL_CTX_set_mode(c->ssl_ctx, SSL_MODE_AUTO_RETRY);
 #if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10100000L
         SSL_CTX_set_security_level(c->ssl_ctx, 0);
 #endif
+        if (SSL_CTX_set_cipher_list(c->ssl_ctx,
+                                    "DEFAULT:!aNULL:!eNULL:!MD5:!DES:!RC4:!EXPORT") != 1) {
+            SSL_CTX_free(c->ssl_ctx);
+            c->ssl_ctx = NULL;
+            return -1;
+        }
     }
     c->ssl = SSL_new(c->ssl_ctx);
     if (!c->ssl) return -1;
@@ -295,7 +337,22 @@ static int setup_tls_session(openssl_ctx_t *c) {
     SSL_set_fd(c->ssl, (int)c->fd);
 #endif
     SSL_set_tlsext_host_name(c->ssl, "digitalpaper.local");
-    return SSL_connect(c->ssl) == 1 ? 0 : -1;
+    while (1) {
+#if !defined(_WIN32)
+        errno = 0;
+#endif
+        int rc = SSL_connect(c->ssl);
+        if (rc == 1) return 0;
+#if !defined(_WIN32)
+        int err = SSL_get_error(c->ssl, rc);
+        if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
+            && errno == EINTR) {
+            continue;
+        }
+#endif
+        c->io_failed = 1;
+        return -1;
+    }
 }
 
 static int verify_pinned_cert(SSL *ssl, const uint8_t *pinned_der, size_t pinned_len) {
@@ -318,16 +375,11 @@ static quaderno_transport_rc_t ossl_connect(void *vctx, const char *host, uint16
                                             int use_tls, const uint8_t *pinned_der,
                                             size_t pinned_len, int timeout_ms) {
     openssl_ctx_t *c = (openssl_ctx_t *)vctx;
+    if (!c) return QUADERNO_TRANSPORT_ERR;
     ossl_close(c);
     if (!host || !host[0]) return QUADERNO_TRANSPORT_ERR;
 
-#if defined(_WIN32)
-    static int wsa_ready = 0;
-    if (!wsa_ready) {
-        WSADATA wd;
-        if (WSAStartup(MAKEWORD(2, 2), &wd) == 0) wsa_ready = 1;
-    }
-#endif
+    q_ensure_winsock();
 
     c->fd = dial_tcp(host, port, timeout_ms);
     if (c->fd == QSOCK_INVALID) return QUADERNO_TRANSPORT_ERR;
@@ -338,6 +390,7 @@ static quaderno_transport_rc_t ossl_connect(void *vctx, const char *host, uint16
         return QUADERNO_TRANSPORT_ERR;
     }
     if (pinned_der && pinned_len > 0 && verify_pinned_cert(c->ssl, pinned_der, pinned_len) != 0) {
+        c->io_failed = 1;
         ossl_close(c);
         return QUADERNO_TRANSPORT_ERR_CERT_PIN;
     }
@@ -346,35 +399,76 @@ static quaderno_transport_rc_t ossl_connect(void *vctx, const char *host, uint16
 
 static quaderno_ssize_t ossl_send(void *vctx, const void *buf, size_t len) {
     openssl_ctx_t *c = (openssl_ctx_t *)vctx;
+    if (!c || (!buf && len > 0)) return -1;
+    if (len == 0) return (c->ssl || c->fd != QSOCK_INVALID) ? 0 : -1;
     if (c->ssl) {
-        int n = SSL_write(c->ssl, buf, (int)(len > 0x7fffffff ? 0x7fffffff : len));
-        return n > 0 ? (quaderno_ssize_t)n : -1;
+        while (1) {
+#if !defined(_WIN32)
+            errno = 0;
+#endif
+            int n = SSL_write(c->ssl, buf, (int)(len > 0x7fffffff ? 0x7fffffff : len));
+            if (n > 0) return (quaderno_ssize_t)n;
+#if !defined(_WIN32)
+            int err = SSL_get_error(c->ssl, n);
+            if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ
+                 || err == SSL_ERROR_WANT_WRITE) && errno == EINTR) {
+                continue;
+            }
+#endif
+            c->io_failed = 1;
+            return -1;
+        }
     }
     if (c->fd == QSOCK_INVALID) return -1;
 #if defined(_WIN32)
     int n = send(c->fd, (const char *)buf, (int)(len > 0x7fffffff ? 0x7fffffff : len), 0);
     return n > 0 ? (quaderno_ssize_t)n : -1;
-#elif defined(MSG_NOSIGNAL)
-    return send(c->fd, buf, len, MSG_NOSIGNAL);
 #else
-    return send(c->fd, buf, len, 0);
+    ssize_t n;
+    do {
+#  if defined(MSG_NOSIGNAL)
+        n = send(c->fd, buf, len, MSG_NOSIGNAL);
+#  else
+        n = send(c->fd, buf, len, 0);
+#  endif
+    } while (n < 0 && errno == EINTR);
+    return n > 0 ? (quaderno_ssize_t)n : -1;
 #endif
 }
 
 static quaderno_ssize_t ossl_recv(void *vctx, void *buf, size_t len) {
     openssl_ctx_t *c = (openssl_ctx_t *)vctx;
+    if (!c || (!buf && len > 0)) return -1;
+    if (len == 0) return (c->ssl || c->fd != QSOCK_INVALID) ? 0 : -1;
     if (c->ssl) {
-        int n = SSL_read(c->ssl, buf, (int)(len > 0x7fffffff ? 0x7fffffff : len));
-        if (n > 0) return (quaderno_ssize_t)n;
-        int err = SSL_get_error(c->ssl, n);
-        return (err == SSL_ERROR_ZERO_RETURN) ? 0 : -1;
+        while (1) {
+#if !defined(_WIN32)
+            errno = 0;
+#endif
+            int n = SSL_read(c->ssl, buf, (int)(len > 0x7fffffff ? 0x7fffffff : len));
+            if (n > 0) return (quaderno_ssize_t)n;
+            int err = SSL_get_error(c->ssl, n);
+            if (err == SSL_ERROR_ZERO_RETURN) return 0;
+#if !defined(_WIN32)
+            if ((err == SSL_ERROR_SYSCALL || err == SSL_ERROR_WANT_READ
+                 || err == SSL_ERROR_WANT_WRITE) && errno == EINTR) {
+                continue;
+            }
+#endif
+            c->io_failed = 1;
+            return -1;
+        }
     }
     if (c->fd == QSOCK_INVALID) return -1;
 #if defined(_WIN32)
     int n = recv(c->fd, (char *)buf, (int)(len > 0x7fffffff ? 0x7fffffff : len), 0);
     return n >= 0 ? (quaderno_ssize_t)n : -1;
 #else
-    return recv(c->fd, buf, len, 0);
+    ssize_t n;
+    do {
+        n = recv(c->fd, buf, len, 0);
+    } while (n < 0 && errno == EINTR);
+    return n >= 0 ? (quaderno_ssize_t)n : -1;
 #endif
 }
 
@@ -404,7 +498,8 @@ int q_probe_tcp(const char *addr, uint16_t port, int timeout_ms) {
     quaderno_transport_t *t = quaderno_transport_openssl_new();
     if (!t) return 0;
     int ok = (t->connect(t->ctx, addr, port, 0, NULL, 0,
-                         timeout_ms > 0 ? timeout_ms : 1500) == QUADERNO_TRANSPORT_OK);
+                         timeout_ms > 0 ? timeout_ms : Q_TCP_PROBE_DEFAULT_TIMEOUT_MS)
+              == QUADERNO_TRANSPORT_OK);
     t->destroy(t->ctx);
     return ok;
 }
@@ -415,7 +510,8 @@ int q_probe_tls_pin(const char *addr, const uint8_t *pinned_der, size_t pinned_l
     if (!t) return 0;
     int ok = (t->connect(t->ctx, addr, QUADERNO_HTTPS_PORT, 1,
                          pinned_der, pinned_len,
-                         timeout_ms > 0 ? timeout_ms : 2000) == QUADERNO_TRANSPORT_OK);
+                         timeout_ms > 0 ? timeout_ms : Q_TLS_PROBE_DEFAULT_TIMEOUT_MS)
+              == QUADERNO_TRANSPORT_OK);
     t->destroy(t->ctx);
     return ok;
 }

@@ -11,10 +11,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32)
-#  include <winsock2.h>
-#endif
-
 void q_mdns_norm_dns(const char *src, char *dst, size_t cap) {
     if (!dst || cap == 0) return;
     if (!src) { dst[0] = '\0'; return; }
@@ -167,7 +163,9 @@ static int has_serial_match(const q_mdns_state_t *st, const char *serial_hint) {
 
 static quaderno_err_t choose_wifi_device(const q_mdns_state_t *st, const char *serial_hint,
                                          const q_mdns_dev_t **chosen_out,
-                                         char *err_out, size_t err_cap) {
+                                         char *err_out, size_t err_cap,
+                                         q_discover_detail_t *detail_out) {
+    if (detail_out) *detail_out = Q_DISC_DETAIL_NONE;
     if (st->n_found == 0) {
         q_strlcpy(err_out,
                   "no QUADERNO found on Wi-Fi via mDNS (_dp_fujitsu._tcp.local)", err_cap);
@@ -180,6 +178,7 @@ static quaderno_err_t choose_wifi_device(const q_mdns_state_t *st, const char *s
                 return QUADERNO_OK;
             }
         }
+        if (detail_out) *detail_out = Q_DISC_DETAIL_SERIAL_MISMATCH;
         if (err_out && err_cap > 0) {
             snprintf(err_out, err_cap,
                      "the QUADERNO on Wi-Fi (serial %s) isn't the one these credentials "
@@ -190,6 +189,7 @@ static quaderno_err_t choose_wifi_device(const q_mdns_state_t *st, const char *s
         return QUADERNO_ERR_DEVICE_NOT_FOUND;
     }
     if (st->n_found > 1) {
+        if (detail_out) *detail_out = Q_DISC_DETAIL_AMBIGUOUS;
         if (err_out && err_cap > 0) {
             snprintf(err_out, err_cap,
                      "%zu QUADERNOs on Wi-Fi: pass explicit addr or serial_hint to pick one",
@@ -204,10 +204,10 @@ static quaderno_err_t choose_wifi_device(const q_mdns_state_t *st, const char *s
 static quaderno_err_t probe_chosen_wifi_device(const q_mdns_dev_t *chosen,
                                                const uint8_t *pinned_der, size_t pinned_len,
                                                char *err_out, size_t err_cap) {
-    int reachable = (pinned_der && pinned_len > 0)
-                  ? q_probe_tls_pin(chosen->addr, pinned_der, pinned_len, 2000)
-                  : q_probe_tcp(chosen->addr, QUADERNO_HTTPS_PORT, 2000);
-    if (!reachable) {
+    /* When pinned_der is provided, q_mdns_verify_candidates() already verified
+     * TLS + certificate pin on port 8443 for this candidate; skip duplicate probe. */
+    if (pinned_der && pinned_len > 0) return QUADERNO_OK;
+    if (!q_probe_tcp(chosen->addr, QUADERNO_HTTPS_PORT, Q_MDNS_PROBE_TIMEOUT_MS)) {
         if (err_out && err_cap > 0) {
             snprintf(err_out, err_cap,
                      "found QUADERNO (%s) on Wi-Fi at %s, but port 8443 did not answer",
@@ -221,12 +221,12 @@ static quaderno_err_t probe_chosen_wifi_device(const q_mdns_dev_t *chosen,
 quaderno_err_t q_mdns_discover_ex(const char *serial_hint,
                                   const uint8_t *pinned_der, size_t pinned_len,
                                   char *addr_out, size_t addr_cap, int timeout_ms,
-                                  char *err_out, size_t err_cap) {
+                                  char *err_out, size_t err_cap,
+                                  q_discover_detail_t *detail_out) {
+    if (detail_out) *detail_out = Q_DISC_DETAIL_NONE;
     if (!addr_out || addr_cap == 0) return QUADERNO_ERR_INVALID_ARG;
-#if defined(_WIN32)
-    WSADATA wd;
-    WSAStartup(MAKEWORD(2, 2), &wd);
-#endif
+    q_ensure_winsock();
+
     int total_ms = timeout_ms > 0 ? timeout_ms : Q_MDNS_DISCOVER_TIMEOUT_MS;
     int64_t deadline = q_now_ms() + total_ms;
 
@@ -236,40 +236,76 @@ quaderno_err_t q_mdns_discover_ex(const char *serial_hint,
         return QUADERNO_ERR_NOMEM;
     }
 
-    int fast_ms = total_ms < 2000 ? total_ms : 2000;
+    int fast_ms = total_ms < Q_MDNS_FAST_PATH_TIMEOUT_MS ? total_ms : Q_MDNS_FAST_PATH_TIMEOUT_MS;
     q_mdns_browse_platform(st, fast_ms, serial_hint, pinned_der, pinned_len);
 
     if (!has_serial_match(st, serial_hint) && q_now_ms() < deadline)
         q_mdns_browse_udp(st, deadline, serial_hint, pinned_der, pinned_len);
 
     const q_mdns_dev_t *chosen = NULL;
-    quaderno_err_t rc = choose_wifi_device(st, serial_hint, &chosen, err_out, err_cap);
+    quaderno_err_t rc = choose_wifi_device(st, serial_hint, &chosen, err_out, err_cap, detail_out);
     if (rc == QUADERNO_OK)
         rc = probe_chosen_wifi_device(chosen, pinned_der, pinned_len, err_out, err_cap);
-    if (rc == QUADERNO_OK)
+    if (rc == QUADERNO_OK) {
         rc = q_copy_cstr(chosen->addr, addr_out, addr_cap);
+        if (rc != QUADERNO_OK)
+            q_strlcpy(err_out, "address buffer too small", err_cap);
+    }
     free(st);
     return rc;
 }
 
-static quaderno_err_t mdns_vtable_discover(void *ctx, const char *serial_hint,
+typedef struct {
+    quaderno_discovery_t vtable;
+    uint8_t             *pinned_der;
+    size_t               pinned_len;
+    q_discover_detail_t  last_detail;
+} mdns_disc_ctx_t;
+
+static quaderno_err_t mdns_vtable_discover(void *vctx, const char *serial_hint,
                                            char *addr_out, size_t addr_cap, int timeout_ms,
                                            char *err_out, size_t err_cap) {
-    (void)ctx;
-    return q_mdns_discover_ex(serial_hint, NULL, 0, addr_out, addr_cap,
-                              timeout_ms, err_out, err_cap);
+    mdns_disc_ctx_t *m = (mdns_disc_ctx_t *)vctx;
+    if (!m) return QUADERNO_ERR_INVALID_ARG;
+    m->last_detail = Q_DISC_DETAIL_NONE;
+    return q_mdns_discover_ex(serial_hint, m->pinned_der, m->pinned_len, addr_out, addr_cap,
+                              timeout_ms, err_out, err_cap, &m->last_detail);
 }
 
-static void mdns_vtable_destroy(void *ctx) {
-    free(ctx);
+static void mdns_vtable_destroy(void *vctx) {
+    mdns_disc_ctx_t *m = (mdns_disc_ctx_t *)vctx;
+    if (!m) return;
+    free(m->pinned_der);
+    free(m);
+}
+
+q_discover_detail_t q_mdns_last_detail(const quaderno_discovery_t *d) {
+    if (!d || d->discover != mdns_vtable_discover || !d->ctx)
+        return Q_DISC_DETAIL_NONE;
+    return ((const mdns_disc_ctx_t *)d->ctx)->last_detail;
+}
+
+quaderno_discovery_t *quaderno_discovery_mdns_new_pinned(const uint8_t *pinned_der,
+                                                         size_t pinned_len) {
+    if (!pinned_der && pinned_len > 0) return NULL;
+    mdns_disc_ctx_t *m = calloc(1, sizeof(*m));
+    if (!m) return NULL;
+    if (pinned_der && pinned_len > 0) {
+        m->pinned_der = malloc(pinned_len);
+        if (!m->pinned_der) {
+            free(m);
+            return NULL;
+        }
+        memcpy(m->pinned_der, pinned_der, pinned_len);
+        m->pinned_len = pinned_len;
+    }
+    m->vtable.name = "mdns";
+    m->vtable.ctx = m;
+    m->vtable.discover = mdns_vtable_discover;
+    m->vtable.destroy = mdns_vtable_destroy;
+    return &m->vtable;
 }
 
 quaderno_discovery_t *quaderno_discovery_mdns_new(void) {
-    quaderno_discovery_t *d = calloc(1, sizeof(*d));
-    if (!d) return NULL;
-    d->name = "mdns";
-    d->ctx = d;
-    d->discover = mdns_vtable_discover;
-    d->destroy = mdns_vtable_destroy;
-    return d;
+    return quaderno_discovery_mdns_new_pinned(NULL, 0);
 }

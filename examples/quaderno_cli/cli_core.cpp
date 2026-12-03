@@ -11,6 +11,8 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <climits>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -110,6 +112,7 @@ std::vector<std::string> extract_subcommand_verbose(const std::string &cmd,
             out.push_back(a);
         } else if (!after_dashdash && a == "--") {
             after_dashdash = true;
+            out.push_back(a);
         } else if (!after_dashdash && (a == "-v" || a == "--verbose")) {
             verbose_out = true;
         } else {
@@ -232,7 +235,13 @@ static void vt_destroy(void *vctx) {
 
 quaderno_transport_t *make_verbose_transport(quaderno_transport_t *inner) {
     if (!inner) return nullptr;
-    auto *c = new VerboseTransportCtx();
+    VerboseTransportCtx *c = nullptr;
+    try {
+        c = new VerboseTransportCtx();
+    } catch (...) {
+        inner->destroy(inner->ctx);
+        throw;
+    }
     c->inner = inner;
     c->vtable.ctx = c;
     c->vtable.connect = vt_connect;
@@ -325,6 +334,27 @@ std::string format_entry_row(const quaderno::Entry &e, bool long_fmt, bool full_
     return oss.str();
 }
 
+int parse_positive_int(const std::string &s, const std::string &ctx) {
+    if (s.empty()) throw UsageError(ctx + ": expected a positive integer");
+    unsigned long long val = 0;
+    for (unsigned char c : s) {
+        if (!std::isdigit(c)) {
+            throw UsageError(ctx + ": invalid positive integer '" + s + "'");
+        }
+        val = val * 10ULL + static_cast<unsigned long long>(c - '0');
+        if (val > static_cast<unsigned long long>(INT_MAX)) {
+            throw UsageError(ctx + ": integer out of range '" + s + "'");
+        }
+    }
+    if (val == 0) throw UsageError(ctx + ": must be >= 1");
+    return static_cast<int>(val);
+}
+
+#if !defined(_WIN32)
+static volatile sig_atomic_t g_secret_sigint = 0;
+static void on_secret_sigint(int) { g_secret_sigint = 1; }
+#endif
+
 std::string read_secret(const std::optional<std::string> &explicit_pw,
                         bool from_stdin, const std::string &prompt, bool required) {
     if (explicit_pw.has_value()) return *explicit_pw;
@@ -346,9 +376,33 @@ std::string read_secret(const std::optional<std::string> &explicit_pw,
         newt.c_lflag &= ~static_cast<tcflag_t>(ECHO);
         tcsetattr(STDIN_FILENO, TCSANOW, &newt);
     }
+    g_secret_sigint = 0;
+    struct sigaction sa{}, old_sa{};
+    sa.sa_handler = on_secret_sigint;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* Do not set SA_RESTART so Ctrl-C wakes read() */
+    bool sig_installed = (sigaction(SIGINT, &sa, &old_sa) == 0);
+
+    auto restore = quaderno::detail::make_scope_guard([&]() noexcept {
+        if (changed) tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+        if (sig_installed) sigaction(SIGINT, &old_sa, nullptr);
+    });
+
     std::getline(std::cin, pw);
-    if (changed) tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+    if (changed) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+        changed = false;
+    }
+    if (sig_installed) {
+        sigaction(SIGINT, &old_sa, nullptr);
+        sig_installed = false;
+    }
     std::cerr << "\n";
+    if (g_secret_sigint) {
+        wipe_string(pw);
+        std::raise(SIGINT);
+        throw std::runtime_error("interrupted");
+    }
 #else
     std::getline(std::cin, pw);
 #endif
@@ -392,34 +446,26 @@ quaderno_options_t make_session_opts(const GlobalOpts &g,
     return opts;
 }
 
-static std::string read_first_line_trimmed(const fs::path &p) {
-    std::ifstream ifs(p);
-    if (!ifs) return "";
-    std::string s;
-    std::getline(ifs, s);
-    while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.pop_back();
-    return s;
-}
-
 quaderno::Device open_device(const GlobalOpts &g) {
     std::string addr_s, cfg_s;
     quaderno_options_t opts = make_session_opts(g, addr_s, cfg_s);
     std::string cdir = cfg_s.empty() ? quaderno::default_config_dir() : cfg_s;
-    std::error_code ec;
-    bool has_id = !cdir.empty() && fs::is_regular_file(fs::path(cdir) / "deviceid.dat", ec);
-    ec.clear();
-    bool has_cert = !cdir.empty() && fs::is_regular_file(fs::path(cdir) / "devicecert.bin", ec);
-    if (has_id && !has_cert) {
-        std::cerr << "warning: " << (fs::path(cdir) / "devicecert.bin").string()
-                  << " is missing; TLS certificate pinning is inactive (re-run 'qd pair --force')\n";
+    quaderno::CredsInfo ci;
+    try {
+        ci = quaderno::inspect_credentials(cfg_s);
+    } catch (const quaderno::Error &) {}
+    if (ci.has_credentials && !ci.has_pinned_cert) {
+        std::cerr << tty_safe("warning: TLS certificate pin is missing in "
+                              + (cdir.empty() ? std::string("(default config)") : cdir)
+                              + "; TLS certificate pinning is inactive (re-run 'qd pair --force')",
+                              true)
+                  << "\n";
     }
     if (is_verbose()) {
-        std::string ser = cdir.empty() ? "" : read_first_line_trimmed(fs::path(cdir) / "serial.dat");
-        std::string cached = cdir.empty() ? "" : read_first_line_trimmed(fs::path(cdir) / "wifi_addr.dat");
         std::string info = "config: " + (cdir.empty() ? "(none)" : cdir)
-                         + " (cert pin: " + (has_cert ? "yes" : "no");
-        if (!ser.empty()) info += ", serial: " + ser;
-        if (!cached.empty()) info += ", cached wifi: " + cached;
+                         + " (cert pin: " + (ci.has_pinned_cert ? "yes" : "no");
+        if (!ci.serial.empty()) info += ", serial: " + ci.serial;
+        if (!ci.cached_wifi_addr.empty()) info += ", cached wifi: " + ci.cached_wifi_addr;
         info += ")";
         vlog(info);
         if (opts.addr) {
@@ -605,6 +651,12 @@ struct AtomicTmpFile {
                                      + std::strerror(errno));
         }
         tmp_path = buf.data();
+#  if defined(FD_CLOEXEC)
+        {
+            int fdfl = fcntl(fd, F_GETFD, 0);
+            if (fdfl >= 0) (void)fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+        }
+#  endif
         (void)fchmod(fd, g_file_mode);
 #endif
     }
@@ -722,8 +774,8 @@ int64_t stream_to_file_atomic(
     }
     if (rc != QUADERNO_OK) {
         const quaderno_error_t *e = quaderno_last_error(dev.raw());
-        if (e) quaderno::throw_error(*e);
-        throw quaderno::Error(rc, "download failed");
+        if (e && e->code == rc) quaderno::throw_error(*e);
+        quaderno::detail::throw_code(rc, "download failed");
     }
     tmp.commit();
     auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(

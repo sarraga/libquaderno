@@ -122,7 +122,7 @@ static void wait_sdref(DNSServiceRef ref, int64_t deadline_ms,
     while (fd >= 0 && q_now_ms() < deadline_ms && !is_done(ctx)) {
         int64_t rem = deadline_ms - q_now_ms();
         if (rem <= 0) break;
-        if (rem > 200) rem = 200;
+        if (rem > MDNS_POLL_SLICE_MS) rem = MDNS_POLL_SLICE_MS;
         struct pollfd pfd;
         pfd.fd = fd;
         pfd.events = POLLIN;
@@ -153,7 +153,8 @@ void q_mdns_browse_platform(q_mdns_state_t *st, int timeout_ms, const char *seri
     if (timeout_ms <= 0) return;
     int64_t now = q_now_ms();
     int64_t deadline = now + timeout_ms;
-    int64_t browse_dl = now + (timeout_ms < 1500 ? timeout_ms : 1500);
+    int64_t browse_dl = now + (timeout_ms < MDNS_BONJOUR_BROWSE_MS
+                               ? timeout_ms : MDNS_BONJOUR_BROWSE_MS);
 
     bonjour_browse_ctx_t bc;
     memset(&bc, 0, sizeof(bc));
@@ -174,7 +175,7 @@ void q_mdns_browse_platform(q_mdns_state_t *st, int timeout_ms, const char *seri
                               bc.items[i].regtype, bc.items[i].domain,
                               on_bonjour_resolve, &rc) != kDNSServiceErr_NoError || !rref)
             continue;
-        int64_t rdl = q_now_ms() + 1000;
+        int64_t rdl = q_now_ms() + MDNS_BONJOUR_STEP_MS;
         if (rdl > deadline) rdl = deadline;
         wait_sdref(rref, rdl, resolve_done, &rc);
         if (!rc.resolved || rc.port != QUADERNO_HTTP_PORT) continue;
@@ -189,7 +190,7 @@ void q_mdns_browse_platform(q_mdns_state_t *st, int timeout_ms, const char *seri
                                   kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6,
                                   fqhost, on_bonjour_addr, &ac) != kDNSServiceErr_NoError || !aref)
             continue;
-        int64_t adl = q_now_ms() + 1000;
+        int64_t adl = q_now_ms() + MDNS_BONJOUR_STEP_MS;
         if (adl > deadline) adl = deadline;
         wait_sdref(aref, adl, addr_done, &ac);
 
@@ -217,7 +218,7 @@ static void unescape_avahi(const char *src, char *out, size_t cap) {
         if (src[i] == '\\' && isdigit((unsigned char)src[i + 1])
             && isdigit((unsigned char)src[i + 2]) && isdigit((unsigned char)src[i + 3])) {
             int val = (src[i + 1] - '0') * 100 + (src[i + 2] - '0') * 10 + (src[i + 3] - '0');
-            if (val >= 0 && val <= 255) {
+            if (val > 0 && val <= 255) {
                 out[pos++] = (char)(uint8_t)val;
                 i += 4;
                 continue;
@@ -284,24 +285,30 @@ void q_mdns_browse_platform(q_mdns_state_t *st, int timeout_ms, const char *seri
 
     qbuf_t out;
     qbuf_init(&out);
-    int64_t read_dl = q_now_ms() + (timeout_ms < 2000 ? timeout_ms : 2000);
+    int64_t read_dl = q_now_ms() + (timeout_ms < MDNS_AVAHI_READ_MS
+                                    ? timeout_ms : MDNS_AVAHI_READ_MS);
     while (q_now_ms() < read_dl && out.len < 65536 && !out.err) {
         int64_t rem = read_dl - q_now_ms();
         if (rem <= 0) break;
-        if (rem > 200) rem = 200;
+        if (rem > MDNS_POLL_SLICE_MS) rem = MDNS_POLL_SLICE_MS;
         struct pollfd pfd;
         pfd.fd = pipefd[0];
         pfd.events = POLLIN;
         pfd.revents = 0;
         int prc = poll(&pfd, 1, (int)rem);
         if (prc < 0 && errno == EINTR) continue;
-        if (prc > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+        if (prc > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
             char buf[1024];
             ssize_t n = read(pipefd[0], buf, sizeof(buf));
-            if (n <= 0) break;
+            if (n < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                break;
+            }
+            if (n == 0) break;
             qbuf_append(&out, buf, (size_t)n);
         }
     }
+    int truncated = (out.len >= 65536);
     close(pipefd[0]);
     int status = 0;
     int64_t wait_dl = q_now_ms() + 50;
@@ -318,9 +325,15 @@ void q_mdns_browse_platform(q_mdns_state_t *st, int timeout_ms, const char *seri
         }
         q_sleep_ms(5);
     }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || !qbuf_ok(&out)) {
+    int exited_ok = (WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    if ((!exited_ok && !truncated) || !qbuf_ok(&out)) {
         qbuf_free(&out);
         return;
+    }
+    if (truncated && out.data && out.len > 0) {
+        char *last_nl = strrchr(out.data, '\n');
+        if (last_nl) *last_nl = '\0';
+        else out.data[0] = '\0';
     }
 
     typedef struct {

@@ -55,16 +55,17 @@ static bool has_pdf_ext(const fs::path &p) {
 /* --- ls ---------------------------------------------------------------------- */
 
 int cmd_ls(quaderno::Device &dev, const CmdArgs &args) {
-    bool long_fmt = false, recursive = false, use_regex = false;
+    bool long_fmt = false, recursive = false, use_regex = false, end_opts = false;
     std::string path = "Document";
     bool seen_path = false;
 
     for (size_t i = 0; i < args.size(); ++i) {
         const auto &a = args[i];
-        if (a == "-l" || a == "--long") long_fmt = true;
-        else if (a == "-R" || a == "--recursive") recursive = true;
-        else if (a == "-E" || a == "--regex") use_regex = true;
-        else if (!a.empty() && a[0] == '-') throw UsageError("ls: unknown option " + a);
+        if (!end_opts && a == "--") { end_opts = true; continue; }
+        if (!end_opts && (a == "-l" || a == "--long")) long_fmt = true;
+        else if (!end_opts && (a == "-R" || a == "--recursive")) recursive = true;
+        else if (!end_opts && (a == "-E" || a == "--regex")) use_regex = true;
+        else if (!end_opts && !a.empty() && a[0] == '-') throw UsageError("ls: unknown option " + a);
         else if (!seen_path) { path = a; seen_path = true; }
         else throw UsageError("ls: unexpected extra argument " + a);
     }
@@ -91,16 +92,19 @@ int cmd_ls(quaderno::Device &dev, const CmdArgs &args) {
 /* --- get --------------------------------------------------------------------- */
 
 int cmd_get(quaderno::Device &dev, const CmdArgs &args) {
-    bool recursive = false, use_regex = false;
+    bool recursive = false, use_regex = false, end_opts = false;
     std::string output;
     std::vector<std::string> remotes;
 
     for (size_t i = 0; i < args.size(); ++i) {
         const auto &a = args[i];
-        if (a == "-r" || a == "--recursive") recursive = true;
-        else if (a == "-E" || a == "--regex") use_regex = true;
-        else if ((a == "-o" || a == "--output") && i + 1 < args.size()) output = args[++i];
-        else if (!a.empty() && a[0] == '-') throw UsageError("get: unknown option " + a);
+        if (!end_opts && a == "--") { end_opts = true; continue; }
+        if (!end_opts && (a == "-r" || a == "--recursive")) recursive = true;
+        else if (!end_opts && (a == "-E" || a == "--regex")) use_regex = true;
+        else if (!end_opts && (a == "-o" || a == "--output")) {
+            if (i + 1 >= args.size()) throw UsageError("get: " + a + " requires an output path");
+            output = args[++i];
+        } else if (!end_opts && !a.empty() && a[0] == '-') throw UsageError("get: unknown option " + a);
         else remotes.push_back(a);
     }
     if (remotes.empty()) throw UsageError("get: at least one remote path is required");
@@ -234,7 +238,14 @@ static bool upload_one_pdf(quaderno::Device &dev, const quaderno::Entry &folder,
 }
 
 static void upload_local_dir(quaderno::Device &dev, const fs::path &local_dir,
-                             const std::string &remote_dir, int &failures) {
+                             const std::string &remote_dir, int &failures, int depth = 0) {
+    static constexpr int kMaxUploadDepth = 64;
+    if (depth > kMaxUploadDepth) {
+        std::cerr << tty_safe("put: skipping directory deeper than limit: " + local_dir.string(), true)
+                  << "\n";
+        failures++;
+        return;
+    }
     quaderno::Entry target = ensure_remote_folder(dev, remote_dir, true);
     std::set<std::string> existing_names = list_existing_names(dev, target.id);
 
@@ -242,6 +253,8 @@ static void upload_local_dir(quaderno::Device &dev, const fs::path &local_dir,
     for (const auto &item : fs::directory_iterator(local_dir)) {
         std::string name = item.path().filename().string();
         if (name.empty() || name[0] == '.') continue;
+        std::error_code ec;
+        if (item.is_symlink(ec) || ec) continue;
         entries.push_back(item);
     }
     std::sort(entries.begin(), entries.end(),
@@ -251,9 +264,10 @@ static void upload_local_dir(quaderno::Device &dev, const fs::path &local_dir,
 
     for (const auto &item : entries) {
         std::string name = item.path().filename().string();
-        if (item.is_directory()) {
-            upload_local_dir(dev, item.path(), target.path + "/" + name, failures);
-        } else if (item.is_regular_file() && has_pdf_ext(item.path())) {
+        std::error_code ec;
+        if (item.is_directory(ec) && !ec) {
+            upload_local_dir(dev, item.path(), target.path + "/" + name, failures, depth + 1);
+        } else if (item.is_regular_file(ec) && !ec && has_pdf_ext(item.path())) {
             if (!upload_one_pdf(dev, target, name, item.path(), existing_names, true)) {
                 failures++;
             }
@@ -270,17 +284,22 @@ struct PutArgs {
 
 static PutArgs parse_put_args(const CmdArgs &args) {
     PutArgs out;
+    bool end_opts = false;
     for (size_t i = 0; i < args.size(); ++i) {
         const auto &a = args[i];
-        if (a == "-r" || a == "--recursive") {
+        if (!end_opts && a == "--") {
+            end_opts = true;
+            continue;
+        }
+        if (!end_opts && (a == "-r" || a == "--recursive")) {
             out.recursive = true;
-        } else if (a == "-d" || a == "--dest") {
+        } else if (!end_opts && (a == "-d" || a == "--dest")) {
             if (i + 1 >= args.size()) {
                 throw UsageError("put: " + a + " requires a destination path");
             }
             out.dest = args[++i];
             out.dest_explicit = true;
-        } else if (!a.empty() && a[0] == '-') {
+        } else if (!end_opts && !a.empty() && a[0] == '-') {
             throw UsageError("put: unknown option " + a);
         } else {
             out.locals.push_back(a);
@@ -412,15 +431,16 @@ int cmd_put(quaderno::Device &dev, const CmdArgs &args) {
 /* --- rm ---------------------------------------------------------------------- */
 
 int cmd_rm(quaderno::Device &dev, const CmdArgs &args) {
-    bool recursive = false, yes = false, use_regex = false;
+    bool recursive = false, yes = false, use_regex = false, end_opts = false;
     std::vector<std::string> remotes;
 
     for (size_t i = 0; i < args.size(); ++i) {
         const auto &a = args[i];
-        if (a == "-r" || a == "--recursive") recursive = true;
-        else if (a == "-y" || a == "--yes") yes = true;
-        else if (a == "-E" || a == "--regex") use_regex = true;
-        else if (!a.empty() && a[0] == '-') throw UsageError("rm: unknown option " + a);
+        if (!end_opts && a == "--") { end_opts = true; continue; }
+        if (!end_opts && (a == "-r" || a == "--recursive")) recursive = true;
+        else if (!end_opts && (a == "-y" || a == "--yes")) yes = true;
+        else if (!end_opts && (a == "-E" || a == "--regex")) use_regex = true;
+        else if (!end_opts && !a.empty() && a[0] == '-') throw UsageError("rm: unknown option " + a);
         else remotes.push_back(a);
     }
     if (remotes.empty()) throw UsageError("rm: at least one remote path is required");
@@ -465,11 +485,12 @@ int cmd_rm(quaderno::Device &dev, const CmdArgs &args) {
 /* --- mkdir ------------------------------------------------------------------- */
 
 int cmd_mkdir(quaderno::Device &dev, const CmdArgs &args) {
-    bool parents = false;
+    bool parents = false, end_opts = false;
     std::vector<std::string> remotes;
     for (const auto &a : args) {
-        if (a == "-p" || a == "--parents") parents = true;
-        else if (!a.empty() && a[0] == '-') throw UsageError("mkdir: unknown option " + a);
+        if (!end_opts && a == "--") { end_opts = true; continue; }
+        if (!end_opts && (a == "-p" || a == "--parents")) parents = true;
+        else if (!end_opts && !a.empty() && a[0] == '-') throw UsageError("mkdir: unknown option " + a);
         else remotes.push_back(a);
     }
     if (remotes.empty()) throw UsageError("mkdir: at least one folder path is required");
@@ -485,9 +506,11 @@ int cmd_mkdir(quaderno::Device &dev, const CmdArgs &args) {
 static void parse_src_dst(const std::string &cmd_name, const CmdArgs &args,
                           bool &use_regex, std::vector<std::string> &srcs, std::string &dst) {
     std::vector<std::string> pos;
+    bool end_opts = false;
     for (const auto &a : args) {
-        if (a == "-E" || a == "--regex") use_regex = true;
-        else if (!a.empty() && a[0] == '-') throw UsageError(cmd_name + ": unknown option " + a);
+        if (!end_opts && a == "--") { end_opts = true; continue; }
+        if (!end_opts && (a == "-E" || a == "--regex")) use_regex = true;
+        else if (!end_opts && !a.empty() && a[0] == '-') throw UsageError(cmd_name + ": unknown option " + a);
         else pos.push_back(a);
     }
     if (pos.size() < 2) throw UsageError(cmd_name + ": requires SRC... DST");
@@ -574,10 +597,14 @@ int cmd_cp(quaderno::Device &dev, const CmdArgs &args) {
 int cmd_replace(quaderno::Device &dev, const CmdArgs &args) {
     std::string local_path, remote_doc, revision;
     std::vector<std::string> pos;
+    bool end_opts = false;
     for (size_t i = 0; i < args.size(); ++i) {
         const auto &a = args[i];
-        if (a == "--revision" && i + 1 < args.size()) revision = args[++i];
-        else if (!a.empty() && a[0] == '-') throw UsageError("replace: unknown option " + a);
+        if (!end_opts && a == "--") { end_opts = true; continue; }
+        if (!end_opts && a == "--revision") {
+            if (i + 1 >= args.size()) throw UsageError("replace: --revision requires a value");
+            revision = args[++i];
+        } else if (!end_opts && !a.empty() && a[0] == '-') throw UsageError("replace: unknown option " + a);
         else pos.push_back(a);
     }
     if (pos.size() != 2) throw UsageError("replace: usage: replace LOCAL REMOTE [--revision REV]");
@@ -587,28 +614,32 @@ int cmd_replace(quaderno::Device &dev, const CmdArgs &args) {
     auto entry = dev.resolve(norm_remote_path(remote_doc), true);
     auto res = dev.replace_file(entry.id, local_path, revision);
     std::cout << tty_safe("replaced " + entry.path) << "\n";
-    if (!res.file_revision.empty()) std::cout << "revision: " << res.file_revision << "\n";
+    if (!res.file_revision.empty()) std::cout << "revision: " << tty_safe(res.file_revision) << "\n";
     return EXIT_OK;
 }
 
 int cmd_annotations(quaderno::Device &dev, const CmdArgs &args) {
     std::string output;
     std::vector<std::string> pos;
+    bool end_opts = false;
     for (size_t i = 0; i < args.size(); ++i) {
         const auto &a = args[i];
-        if ((a == "-o" || a == "--output") && i + 1 < args.size()) output = args[++i];
-        else if (!a.empty() && a[0] == '-') throw UsageError("annotations: unknown option " + a);
+        if (!end_opts && a == "--") { end_opts = true; continue; }
+        if (!end_opts && (a == "-o" || a == "--output")) {
+            if (i + 1 >= args.size()) throw UsageError("annotations: " + a + " requires an output path");
+            output = args[++i];
+        } else if (!end_opts && !a.empty() && a[0] == '-') throw UsageError("annotations: unknown option " + a);
         else pos.push_back(a);
     }
     if (pos.size() != 2) throw UsageError("annotations: usage: annotations REMOTE PAGE [-o OUT]");
-    int page = std::stoi(pos[1]);
+    int page = parse_positive_int(pos[1], "annotations: PAGE");
     auto entry = dev.resolve(norm_remote_path(pos[0]), true);
     fs::path dest = output.empty() ? fs::path("annotations-p" + std::to_string(page) + ".bin")
                                    : fs::path(output);
     int64_t n = stream_to_file_atomic(dev, dest, [&](quaderno_write_cb cb, void *ud) {
         return quaderno_download_annotation(dev.raw(), entry.id.c_str(), page, cb, ud, nullptr);
     });
-    std::cout << "saved " << dest.string() << " (" << human_bytes(n) << ")\n";
+    std::cout << "saved " << tty_safe(dest.string()) << " (" << human_bytes(n) << ")\n";
     return EXIT_OK;
 }
 
@@ -616,19 +647,28 @@ int cmd_annotations(quaderno::Device &dev, const CmdArgs &args) {
 
 int cmd_search(quaderno::Device &dev, const CmdArgs &args) {
     std::string keyword, target = "meta", origin_folder, sort_key, mark = "all";
-    bool notes = false, docs = false, desc = false, long_fmt = false;
+    bool notes = false, docs = false, desc = false, long_fmt = false, end_opts = false;
 
     for (size_t i = 0; i < args.size(); ++i) {
         const auto &a = args[i];
-        if ((a == "-t" || a == "--target") && i + 1 < args.size()) target = args[++i];
-        else if ((a == "-f" || a == "--folder") && i + 1 < args.size()) origin_folder = args[++i];
-        else if (a == "--notes") notes = true;
-        else if (a == "--docs") docs = true;
-        else if (a == "--sort" && i + 1 < args.size()) sort_key = args[++i];
-        else if (a == "--desc") desc = true;
-        else if (a == "--mark" && i + 1 < args.size()) mark = args[++i];
-        else if (a == "-l" || a == "--long") long_fmt = true;
-        else if (!a.empty() && a[0] == '-') throw UsageError("search: unknown option " + a);
+        if (!end_opts && a == "--") { end_opts = true; continue; }
+        if (!end_opts && (a == "-t" || a == "--target")) {
+            if (i + 1 >= args.size()) throw UsageError("search: " + a + " requires a value");
+            target = args[++i];
+        } else if (!end_opts && (a == "-f" || a == "--folder")) {
+            if (i + 1 >= args.size()) throw UsageError("search: " + a + " requires a folder");
+            origin_folder = args[++i];
+        } else if (!end_opts && a == "--notes") notes = true;
+        else if (!end_opts && a == "--docs") docs = true;
+        else if (!end_opts && a == "--sort") {
+            if (i + 1 >= args.size()) throw UsageError("search: --sort requires a field");
+            sort_key = args[++i];
+        } else if (!end_opts && a == "--desc") desc = true;
+        else if (!end_opts && a == "--mark") {
+            if (i + 1 >= args.size()) throw UsageError("search: --mark requires a value");
+            mark = args[++i];
+        } else if (!end_opts && (a == "-l" || a == "--long")) long_fmt = true;
+        else if (!end_opts && !a.empty() && a[0] == '-') throw UsageError("search: unknown option " + a);
         else if (keyword.empty()) keyword = a;
         else throw UsageError("search: unexpected argument " + a);
     }
@@ -715,27 +755,95 @@ static void save_sync_state(const fs::path &state_path, const SyncState &st) {
     write_file_atomic(state_path, payload.data(), payload.size());
 }
 
-/* Minimal strict JSON parser for .quaderno-sync.json */
+/* Minimal strict RFC 8259 JSON parser for .quaderno-sync.json */
 struct MiniJson {
     const std::string &s;
     size_t p = 0;
     void ws() { while (p < s.size() && std::isspace(static_cast<unsigned char>(s[p]))) p++; }
     bool consume(char c) { ws(); if (p < s.size() && s[p] == c) { p++; return true; } return false; }
     void expect(char c) { if (!consume(c)) throw std::runtime_error("malformed sync state JSON"); }
+
+    static uint32_t parse_hex4(const std::string &str, size_t pos) {
+        if (pos + 4 > str.size()) throw std::runtime_error("truncated \\uXXXX escape in sync state");
+        uint32_t v = 0;
+        for (size_t i = 0; i < 4; ++i) {
+            unsigned char c = static_cast<unsigned char>(str[pos + i]);
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= static_cast<uint32_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= static_cast<uint32_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= static_cast<uint32_t>(c - 'A' + 10);
+            else throw std::runtime_error("invalid \\uXXXX escape in sync state");
+        }
+        return v;
+    }
+
+    static void append_utf8(std::string &out, uint32_t cp) {
+        if (cp <= 0x7Fu) {
+            out += static_cast<char>(cp);
+        } else if (cp <= 0x7FFu) {
+            out += static_cast<char>(0xC0u | (cp >> 6));
+            out += static_cast<char>(0x80u | (cp & 0x3Fu));
+        } else if (cp <= 0xFFFFu) {
+            out += static_cast<char>(0xE0u | (cp >> 12));
+            out += static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+            out += static_cast<char>(0x80u | (cp & 0x3Fu));
+        } else if (cp <= 0x10FFFFu) {
+            out += static_cast<char>(0xF0u | (cp >> 18));
+            out += static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+            out += static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+            out += static_cast<char>(0x80u | (cp & 0x3Fu));
+        } else {
+            throw std::runtime_error("invalid Unicode codepoint in sync state");
+        }
+    }
+
     std::string parse_str() {
         expect('"');
         std::string out;
         while (p < s.size() && s[p] != '"') {
-            if (s[p] == '\\' && p + 1 < s.size()) {
+            unsigned char ch = static_cast<unsigned char>(s[p]);
+            if (ch < 0x20u) throw std::runtime_error("unescaped control character in sync state");
+            if (ch == '\\') {
                 p++;
-                if (s[p] == 'n') out += '\n';
-                else if (s[p] == 'r') out += '\r';
-                else if (s[p] == 't') out += '\t';
-                else out += s[p];
+                if (p >= s.size()) throw std::runtime_error("truncated escape in sync state");
+                char esc = s[p++];
+                switch (esc) {
+                case '"':  out += '"'; break;
+                case '\\': out += '\\'; break;
+                case '/':  out += '/'; break;
+                case 'b':  out += '\b'; break;
+                case 'f':  out += '\f'; break;
+                case 'n':  out += '\n'; break;
+                case 'r':  out += '\r'; break;
+                case 't':  out += '\t'; break;
+                case 'u': {
+                    uint32_t u1 = parse_hex4(s, p);
+                    p += 4;
+                    if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
+                        if (p + 6 > s.size() || s[p] != '\\' || s[p + 1] != 'u') {
+                            throw std::runtime_error("unpaired high surrogate in sync state");
+                        }
+                        p += 2;
+                        uint32_t u2 = parse_hex4(s, p);
+                        p += 4;
+                        if (u2 < 0xDC00u || u2 > 0xDFFFu) {
+                            throw std::runtime_error("invalid low surrogate in sync state");
+                        }
+                        uint32_t cp = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
+                        append_utf8(out, cp);
+                    } else if (u1 >= 0xDC00u && u1 <= 0xDFFFu) {
+                        throw std::runtime_error("unexpected low surrogate in sync state");
+                    } else {
+                        append_utf8(out, u1);
+                    }
+                    break;
+                }
+                default:
+                    throw std::runtime_error("unknown escape sequence in sync state");
+                }
             } else {
-                out += s[p];
+                out += s[p++];
             }
-            p++;
         }
         expect('"');
         return out;
@@ -744,8 +852,9 @@ struct MiniJson {
         ws();
         size_t start = p;
         if (p < s.size() && s[p] == '-') p++;
+        size_t digits_start = p;
         while (p < s.size() && std::isdigit(static_cast<unsigned char>(s[p]))) p++;
-        if (p == start) throw std::runtime_error("expected integer in sync state");
+        if (p == digits_start) throw std::runtime_error("expected integer in sync state");
         return std::stoll(s.substr(start, p - start));
     }
     void skip_null() {
@@ -827,13 +936,14 @@ static bool is_pristine_file(const fs::path &root, const SyncRecord &rec) {
 }
 
 int cmd_sync(quaderno::Device &dev, const CmdArgs &args) {
-    bool del = false, dry_run = false, force = false;
+    bool del = false, dry_run = false, force = false, end_opts = false;
     std::vector<std::string> pos;
     for (const auto &a : args) {
-        if (a == "--delete") del = true;
-        else if (a == "-n" || a == "--dry-run") dry_run = true;
-        else if (a == "--force") force = true;
-        else if (!a.empty() && a[0] == '-') throw UsageError("sync: unknown option " + a);
+        if (!end_opts && a == "--") { end_opts = true; continue; }
+        if (!end_opts && a == "--delete") del = true;
+        else if (!end_opts && (a == "-n" || a == "--dry-run")) dry_run = true;
+        else if (!end_opts && a == "--force") force = true;
+        else if (!end_opts && !a.empty() && a[0] == '-') throw UsageError("sync: unknown option " + a);
         else pos.push_back(a);
     }
     if (pos.empty() || pos.size() > 2) {

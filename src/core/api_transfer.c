@@ -32,7 +32,12 @@ quaderno_err_t q_transfer_download_stream(quaderno_t *dev, const char *path,
                                           int64_t range_start, int64_t range_end,
                                           quaderno_write_cb cb, void *userdata,
                                           int64_t *bytes_out) {
-    if (!dev || !cb || !path) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !cb || !path)
+        return q_session_invalid_arg(dev, "download: invalid arguments");
+    if ((range_start < 0 && range_end >= 0)
+        || (range_start >= 0 && range_end >= 0 && range_end < range_start)) {
+        return q_session_invalid_arg(dev, "download: invalid byte range");
+    }
     qbuf_t extra;
     qbuf_init(&extra);
     qbuf_append_str(&extra, "Accept: */*\r\n");
@@ -114,11 +119,11 @@ static int build_multipart_chunk(const char *base_path, const char *filename,
                                  const char *extra_qs, int64_t offset, int64_t total_bytes,
                                  const uint8_t *chunk, size_t chunk_len,
                                  qbuf_t *url, qbuf_t *ctype, qbuf_t *body) {
-    char boundary[37];
-    q_crypto_uuid4(boundary);
     qbuf_init(url);
     qbuf_init(ctype);
     qbuf_init(body);
+    char boundary[37];
+    if (q_crypto_uuid4(boundary) != 0) return -2;
     qbuf_append_fmt(ctype, "multipart/form-data; boundary=%s", boundary);
     qbuf_append_fmt(body,
                     "--%s\r\n"
@@ -216,12 +221,21 @@ quaderno_err_t q_transfer_send_chunked_multipart(quaderno_t *dev, const char *ba
             rc = q_session_set_error(dev, QUADERNO_ERR_IO, 0, NULL, "upload read callback failed");
             break;
         }
+        if (got == 0 && offset < total_bytes) {
+            rc = q_session_set_error(dev, QUADERNO_ERR_IO, 0, NULL,
+                                     "unexpected EOF from upload source at offset %lld of %lld",
+                                     (long long)offset, (long long)total_bytes);
+            break;
+        }
 
         qbuf_t url, ctype, body;
-        if (build_multipart_chunk(base_path, filename, extra_qs, offset, total_bytes,
-                                  chunk, got, &url, &ctype, &body) != 0) {
+        int brc = build_multipart_chunk(base_path, filename, extra_qs, offset, total_bytes,
+                                        chunk, got, &url, &ctype, &body);
+        if (brc != 0) {
             qbuf_free(&url); qbuf_free(&ctype); qbuf_free(&body);
-            rc = q_session_set_error(dev, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
+            rc = q_session_set_error(dev, brc == -2 ? QUADERNO_ERR_CRYPTO : QUADERNO_ERR_NOMEM,
+                                     0, NULL,
+                                     brc == -2 ? "multipart boundary RNG failed" : "out of memory");
             break;
         }
 

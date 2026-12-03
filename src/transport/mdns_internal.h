@@ -18,6 +18,11 @@
 #define MDNS_MAX_PACKETS_TICK 64u
 #define MDNS_MAX_INFO_BYTES   65536u
 #define MDNS_RESEND_MS        500
+#define MDNS_BONJOUR_BROWSE_MS 1500
+#define MDNS_BONJOUR_STEP_MS   1000
+#define MDNS_AVAHI_READ_MS     2000
+#define MDNS_UDP_SETTLE_MS      500
+#define MDNS_POLL_SLICE_MS      200
 
 typedef struct {
     char     addr[64];
@@ -65,18 +70,67 @@ typedef struct {
     size_t          n_found;
 } q_mdns_state_t;
 
-void   q_mdns_norm_dns(const char *src, char *dst, size_t cap);
-size_t q_mdns_rank_ips(char raw_ips[][64], size_t n_raw, char out_ips[][64], size_t cap);
-int    q_mdns_verify_candidates(const char *inst_name, const char *host, uint16_t port,
-                                char raw_ips[][64], size_t n_raw, q_mdns_state_t *st,
-                                int64_t deadline_ms, const char *serial_hint,
-                                const uint8_t *pinned_der, size_t pinned_len);
+/**
+ * Lowercase a DNS name and strip any trailing dot into dst.
+ *
+ * @param      src Source DNS name string (may be NULL).
+ * @param[out] dst Destination buffer receiving the normalized name.
+ * @param      cap Capacity of dst in bytes.
+ */
+void q_mdns_norm_dns(const char *src, char *dst, size_t cap);
 
-/* OS cache fast-path (macOS Bonjour, Linux Avahi, no-op elsewhere) */
+/**
+ * Filter and prioritize candidate Wi-Fi IPs (preferring LAN IPv4 before routable IPv6).
+ *
+ * @param      raw_ips Input array of candidate IP literal strings.
+ * @param      n_raw   Number of entries in raw_ips.
+ * @param[out] out_ips Destination array receiving deduplicated, ranked Wi-Fi IPs.
+ * @param      cap     Maximum number of entries writable into out_ips.
+ * @return Number of ranked valid Wi-Fi IPs written to out_ips.
+ */
+size_t q_mdns_rank_ips(char raw_ips[][64], size_t n_raw, char out_ips[][64], size_t cap);
+
+/**
+ * Probe candidate IPs for a QUADERNO service, checking serial and optional TLS pin.
+ *
+ * @param         inst_name   mDNS service instance name.
+ * @param         host        Resolved mDNS target hostname.
+ * @param         port        Advertised registration HTTP port (typically 8080).
+ * @param         raw_ips     Candidate IP addresses resolved for host.
+ * @param         n_raw       Number of entries in raw_ips.
+ * @param[in,out] st          Shared mDNS browse state updated with verified devices.
+ * @param         deadline_ms Monotonic deadline in milliseconds (q_now_ms() clock).
+ * @param         serial_hint Optional device serial filter (may be NULL).
+ * @param         pinned_der  Optional X.509 DER certificate for TLS 1.2 pin verification (may be NULL).
+ * @param         pinned_len  Byte length of pinned_der.
+ * @return 1 if an early-stop match (matching serial_hint or pin) was found, 0 otherwise.
+ */
+int q_mdns_verify_candidates(const char *inst_name, const char *host, uint16_t port,
+                             char raw_ips[][64], size_t n_raw, q_mdns_state_t *st,
+                             int64_t deadline_ms, const char *serial_hint,
+                             const uint8_t *pinned_der, size_t pinned_len);
+
+/**
+ * Query the OS-native mDNS service cache (Bonjour on macOS, Avahi on Linux; no-op elsewhere).
+ *
+ * @param[in,out] st          Shared mDNS browse state receiving discovered devices.
+ * @param         timeout_ms  Maximum browse budget in milliseconds.
+ * @param         serial_hint Optional device serial filter (may be NULL).
+ * @param         pinned_der  Optional X.509 DER certificate for TLS 1.2 pin verification (may be NULL).
+ * @param         pinned_len  Byte length of pinned_der.
+ */
 void q_mdns_browse_platform(q_mdns_state_t *st, int timeout_ms, const char *serial_hint,
                             const uint8_t *pinned_der, size_t pinned_len);
 
-/* LAN-pinned raw UDP multicast browse fallback */
+/**
+ * Fallback LAN-pinned raw UDP multicast mDNS browse for `_digitalpaper._tcp.local`.
+ *
+ * @param[in,out] st          Shared mDNS browse state receiving discovered devices.
+ * @param         deadline_ms Monotonic deadline in milliseconds (q_now_ms() clock).
+ * @param         serial_hint Optional device serial filter (may be NULL).
+ * @param         pinned_der  Optional X.509 DER certificate for TLS 1.2 pin verification (may be NULL).
+ * @param         pinned_len  Byte length of pinned_der.
+ */
 void q_mdns_browse_udp(q_mdns_state_t *st, int64_t deadline_ms, const char *serial_hint,
                        const uint8_t *pinned_der, size_t pinned_len);
 

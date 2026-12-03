@@ -82,6 +82,11 @@ quaderno_err_t q_session_set_error(quaderno_t *dev, quaderno_err_t code, int htt
     return code;
 }
 
+quaderno_err_t q_session_invalid_arg(quaderno_t *dev, const char *detail) {
+    return q_session_set_error(dev, QUADERNO_ERR_INVALID_ARG, 0, NULL, "%s",
+                               detail ? detail : "invalid argument");
+}
+
 void q_session_save_error(const quaderno_t *dev, quaderno_error_t *saved_out) {
     if (dev && saved_out) *saved_out = dev->last_error;
 }
@@ -237,7 +242,7 @@ quaderno_t *quaderno_new(const quaderno_options_t *raw_opts, quaderno_error_t *e
 
     /* Take ownership of transport immediately; discovery is destroyed right after address resolution */
     dev->transport = opts.transport;
-    dev->timeout_ms = opts.timeout_ms > 0 ? opts.timeout_ms : 60000;
+    dev->timeout_ms = opts.timeout_ms > 0 ? opts.timeout_ms : Q_SESSION_DEFAULT_TIMEOUT_MS;
     dev->conn_mode = opts.conn_mode;
 
     q_creds_t loaded;
@@ -346,6 +351,7 @@ static quaderno_err_t session_https_call(quaderno_t *dev, const char *method, co
     int hrc = qhttp_build_headers(&hdrs, method, path, QUADERNO_HTTPS_PORT,
                                   dev->cookie, content_type, body_len, extra_headers);
     if (hrc != 0) {
+        q_cleanse(hdrs.data, hdrs.cap);
         qbuf_free(&hdrs);
         return q_err_set(&dev->last_error,
                          hrc == -2 ? QUADERNO_ERR_INVALID_ARG : QUADERNO_ERR_NOMEM,
@@ -358,6 +364,7 @@ static quaderno_err_t session_https_call(quaderno_t *dev, const char *method, co
         int reused = dev->connected;
         quaderno_err_t crc = ensure_https_connected(dev);
         if (crc != QUADERNO_OK) {
+            q_cleanse(hdrs.data, hdrs.cap);
             qbuf_free(&hdrs);
             return crc;
         }
@@ -370,12 +377,16 @@ static quaderno_err_t session_https_call(quaderno_t *dev, const char *method, co
         dev->transport->close(dev->transport->ctx);
         dev->connected = 0;
 
-        /* Never retry sink abort, mid-stream drop (would corrupt stream!), protocol error,
+        /* Never retry OOM, sink abort, mid-stream drop (would corrupt stream!), protocol error,
          * non-idempotent POST, or a failure on a freshly opened socket. */
         if (io_rc != QHTTP_IO_NET_ERR || !reused || !method_is_retry_safe(method)) break;
     }
+    q_cleanse(hdrs.data, hdrs.cap);
     qbuf_free(&hdrs);
 
+    if (io_rc == QHTTP_IO_NOMEM) {
+        return q_err_set(&dev->last_error, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
+    }
     if (io_rc == QHTTP_IO_SINK_ABORT) {
         return q_err_set(&dev->last_error, QUADERNO_ERR_IO, 0, NULL,
                          "%s %s: download aborted by write callback", method, path);
@@ -576,17 +587,25 @@ static quaderno_err_t session_reg_get(quaderno_t *dev, const char *path, qhttp_r
 }
 
 quaderno_err_t quaderno_device_info(quaderno_t *dev, quaderno_device_info_t *out) {
-    if (!dev || !out) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !out) return q_session_invalid_arg(dev, "quaderno_device_info: invalid arguments");
     memset(out, 0, sizeof(*out));
     qhttp_resp_t r;
     memset(&r, 0, sizeof(r));
     quaderno_err_t rc = session_reg_get(dev, "/register/information", &r);
     if (rc != QUADERNO_OK) return rc;
-    qjson_doc_t *j = (r.status == 200 && r.body.data) ? qjson_parse(r.body.data, r.body.len) : NULL;
+    if (r.status != 200) {
+        rc = qhttp_map_error(&dev->last_error, "GET", "/register/information", r.status, &r.body);
+        qhttp_resp_free(&r);
+        return rc;
+    }
+    qjson_doc_t *j = r.body.data ? qjson_parse(r.body.data, r.body.len) : NULL;
     qhttp_resp_free(&r);
-    if (!j) return q_err_set(&dev->last_error, QUADERNO_ERR_PROTOCOL, 0, NULL,
-                             "invalid /register/information response");
     const qjson_val_t *root = qjson_root(j);
+    if (!j || !qjson_is_obj(root)) {
+        qjson_free(j);
+        return q_err_set(&dev->last_error, QUADERNO_ERR_PROTOCOL, 200, NULL,
+                         "invalid /register/information response");
+    }
     q_strlcpy(out->model_name, qjson_str(root, "model_name"), sizeof(out->model_name));
     q_strlcpy(out->serial_number, qjson_str(root, "serial_number"), sizeof(out->serial_number));
     q_strlcpy(out->sku_code, qjson_str(root, "sku_code"), sizeof(out->sku_code));
@@ -596,17 +615,23 @@ quaderno_err_t quaderno_device_info(quaderno_t *dev, quaderno_device_info_t *out
 }
 
 quaderno_err_t quaderno_serial_number(quaderno_t *dev, char *out, size_t out_cap) {
-    if (!dev || !out || out_cap == 0) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !out || out_cap == 0)
+        return q_session_invalid_arg(dev, "quaderno_serial_number: invalid arguments");
     qhttp_resp_t r;
     memset(&r, 0, sizeof(r));
     quaderno_err_t rc = session_reg_get(dev, "/register/serial_number", &r);
     if (rc != QUADERNO_OK) return rc;
-    qjson_doc_t *j = (r.status == 200 && r.body.data) ? qjson_parse(r.body.data, r.body.len) : NULL;
+    if (r.status != 200) {
+        rc = qhttp_map_error(&dev->last_error, "GET", "/register/serial_number", r.status, &r.body);
+        qhttp_resp_free(&r);
+        return rc;
+    }
+    qjson_doc_t *j = r.body.data ? qjson_parse(r.body.data, r.body.len) : NULL;
     qhttp_resp_free(&r);
     const char *v = j ? qjson_str(qjson_root(j), "value") : NULL;
     if (!v) {
         qjson_free(j);
-        return q_err_set(&dev->last_error, QUADERNO_ERR_PROTOCOL, 0, NULL, "missing serial value");
+        return q_err_set(&dev->last_error, QUADERNO_ERR_PROTOCOL, 200, NULL, "missing serial value");
     }
     rc = q_session_copy_out(dev, v, out, out_cap);
     qjson_free(j);
@@ -619,7 +644,8 @@ quaderno_err_t quaderno_ping(quaderno_t *dev) {
 }
 
 quaderno_err_t quaderno_api_version(quaderno_t *dev, char *out, size_t out_cap) {
-    if (!dev || !out || out_cap == 0) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !out || out_cap == 0)
+        return q_session_invalid_arg(dev, "quaderno_api_version: invalid arguments");
     qjson_doc_t *doc = NULL;
     const qjson_val_t *j = NULL;
     quaderno_err_t rc = q_session_call_json(dev, "GET", "/api_version", NULL, &doc, &j);
@@ -636,7 +662,8 @@ quaderno_err_t quaderno_api_version(quaderno_t *dev, char *out, size_t out_cap) 
 
 quaderno_err_t quaderno_request_json(quaderno_t *dev, const char *method, const char *path,
                                      const char *json_body, char **json_out) {
-    if (!dev || !method || !path) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !method || !path)
+        return q_session_invalid_arg(dev, "quaderno_request_json: invalid arguments");
     qhttp_resp_t r;
     memset(&r, 0, sizeof(r));
     quaderno_err_t rc = q_session_call_raw(dev, method, path,

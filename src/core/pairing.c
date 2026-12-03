@@ -100,7 +100,8 @@ static const char *trim_pin(const char *pin, size_t *len_out) {
 static void reg_cleanup_best_effort(quaderno_transport_t *transport, const char *addr) {
     qhttp_resp_t cr;
     memset(&cr, 0, sizeof(cr));
-    if (qhttp_reg_call(transport, addr, 10000, "PUT", "/register/cleanup", NULL, &cr, NULL) == QUADERNO_OK)
+    if (qhttp_reg_call(transport, addr, Q_PAIR_CLEANUP_TIMEOUT_MS,
+                       "PUT", "/register/cleanup", NULL, &cr, NULL) == QUADERNO_OK)
         qhttp_resp_free(&cr);
 }
 
@@ -109,7 +110,8 @@ static quaderno_err_t reg_post_json(quaderno_transport_t *transport, const char 
                                     qjson_doc_t **json_out, quaderno_error_t *err) {
     qhttp_resp_t resp;
     memset(&resp, 0, sizeof(resp));
-    quaderno_err_t rc = qhttp_reg_call(transport, addr, 150000, "POST", path, body_json, &resp, err);
+    quaderno_err_t rc = qhttp_reg_call(transport, addr, Q_PAIR_HTTP_TIMEOUT_MS,
+                                       "POST", path, body_json, &resp, err);
     if (rc != QUADERNO_OK) return rc;
 
     if (resp.status != want_status) {
@@ -196,7 +198,10 @@ static quaderno_err_t pair_step2_hash_exchange(pairing_ctx_t *p, quaderno_transp
         qbuf_free(&tmp);
         return q_err_set(err, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
     }
-    q_crypto_hmac_sha256(pair_auth_key(p), 32, (const uint8_t *)tmp.data, tmp.len, p->m2hmac);
+    if (q_crypto_hmac_sha256(pair_auth_key(p), 32, (const uint8_t *)tmp.data, tmp.len, p->m2hmac) != 0) {
+        qbuf_free(&tmp);
+        return q_err_set(err, QUADERNO_ERR_CRYPTO, 0, NULL, "pairing: HMAC failed");
+    }
 
     char *b_n1 = q_base64_encode(p->n1, p->n1_len);
     char *b_n2 = q_base64_encode(p->n2, sizeof(p->n2));
@@ -243,7 +248,10 @@ static quaderno_err_t pair_step2_hash_exchange(pairing_ctx_t *p, quaderno_transp
         qbuf_free(&tmp);
         return q_err_set(err, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
     }
-    q_crypto_hmac_sha256(pair_auth_key(p), 32, (const uint8_t *)tmp.data, tmp.len, want_m3);
+    if (q_crypto_hmac_sha256(pair_auth_key(p), 32, (const uint8_t *)tmp.data, tmp.len, want_m3) != 0) {
+        qbuf_free(&tmp);
+        return q_err_set(err, QUADERNO_ERR_CRYPTO, 0, NULL, "pairing: HMAC failed");
+    }
     qbuf_free(&tmp);
     if (p->m3hmac_len != 32 || !q_crypto_memeq(p->m3hmac, want_m3, 32))
         return q_err_set(err, QUADERNO_ERR_PAIRING, 200, NULL, "pairing: m3 HMAC check failed");
@@ -260,8 +268,14 @@ static quaderno_err_t pair_build_ca_request(pairing_ctx_t *p, quaderno_pin_cb pi
     pin[sizeof(pin) - 1] = '\0';
     size_t plen = 0;
     const char *pstart = trim_pin(pin, &plen);
-    q_crypto_hmac_sha256(pair_auth_key(p), 32, (const uint8_t *)pstart, plen, p->psk);
+    if (plen == 0) {
+        q_cleanse(pin, sizeof(pin));
+        return q_err_set(err, QUADERNO_ERR_PAIRING, 0, NULL, "pairing: empty PIN");
+    }
+    int psk_rc = q_crypto_hmac_sha256(pair_auth_key(p), 32, (const uint8_t *)pstart, plen, p->psk);
     q_cleanse(pin, sizeof(pin));
+    if (psk_rc != 0)
+        return q_err_set(err, QUADERNO_ERR_CRYPTO, 0, NULL, "pairing: PIN HMAC failed");
 
     if (q_crypto_rand_bytes(p->rs, sizeof(p->rs)) != 0)
         return q_err_set(err, QUADERNO_ERR_CRYPTO, 0, NULL, "pairing: RNG failed");
@@ -276,7 +290,11 @@ static quaderno_err_t pair_build_ca_request(pairing_ctx_t *p, quaderno_pin_cb pi
         qbuf_free(&tmp);
         return q_err_set(err, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
     }
-    q_crypto_hmac_sha256(pair_auth_key(p), 32, (const uint8_t *)tmp.data, tmp.len, p->r_hash);
+    if (q_crypto_hmac_sha256(pair_auth_key(p), 32, (const uint8_t *)tmp.data, tmp.len, p->r_hash) != 0) {
+        q_cleanse(tmp.data, tmp.cap);
+        qbuf_free(&tmp);
+        return q_err_set(err, QUADERNO_ERR_CRYPTO, 0, NULL, "pairing: r_hash HMAC failed");
+    }
 
     if (q_crypto_wrap(p->rs, sizeof(p->rs), pair_auth_key(p), pair_kw_key(p),
                       &p->wrapped_rs, &p->wrapped_rs_len) != 0) {
@@ -296,9 +314,11 @@ static quaderno_err_t pair_build_ca_request(pairing_ctx_t *p, quaderno_pin_cb pi
         qbuf_free(&tmp);
         return q_err_set(err, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
     }
-    q_crypto_hmac_sha256(pair_auth_key(p), 32, (const uint8_t *)tmp.data, tmp.len, p->m4hmac);
+    int m4_rc = q_crypto_hmac_sha256(pair_auth_key(p), 32, (const uint8_t *)tmp.data, tmp.len, p->m4hmac);
     q_cleanse(tmp.data, tmp.cap);
     qbuf_free(&tmp);
+    if (m4_rc != 0)
+        return q_err_set(err, QUADERNO_ERR_CRYPTO, 0, NULL, "pairing: m4 HMAC failed");
 
     char *b_n1 = q_base64_encode(p->n1, p->n1_len);
     char *b_rh = q_base64_encode(p->r_hash, 32);
@@ -350,7 +370,10 @@ static quaderno_err_t pair_step3_pin_and_ca(pairing_ctx_t *p, quaderno_transport
         return q_err_set(err, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
     }
     uint8_t want_m5[32];
-    q_crypto_hmac_sha256(pair_auth_key(p), 32, (const uint8_t *)tmp.data, tmp.len, want_m5);
+    if (q_crypto_hmac_sha256(pair_auth_key(p), 32, (const uint8_t *)tmp.data, tmp.len, want_m5) != 0) {
+        qbuf_free(&tmp);
+        return q_err_set(err, QUADERNO_ERR_CRYPTO, 0, NULL, "pairing: m5 HMAC failed");
+    }
     if (p->m5hmac_len != 32 || !q_crypto_memeq(p->m5hmac, want_m5, 32)) {
         qbuf_free(&tmp);
         return q_err_set(err, QUADERNO_ERR_PAIRING, 200, NULL, "pairing: m5 HMAC check failed");
@@ -374,9 +397,11 @@ static quaderno_err_t pair_step3_pin_and_ca(pairing_ctx_t *p, quaderno_transport
         qbuf_free(&tmp);
         return q_err_set(err, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
     }
-    q_crypto_hmac_sha256(pair_auth_key(p), 32, (const uint8_t *)tmp.data, tmp.len, want_eh);
+    int eh_rc = q_crypto_hmac_sha256(pair_auth_key(p), 32, (const uint8_t *)tmp.data, tmp.len, want_eh);
     q_cleanse(tmp.data, tmp.cap);
     qbuf_free(&tmp);
+    if (eh_rc != 0)
+        return q_err_set(err, QUADERNO_ERR_CRYPTO, 0, NULL, "pairing: e_hash HMAC failed");
     if (p->e_hash_len != 32 || !q_crypto_memeq(p->e_hash, want_eh, 32))
         return q_err_set(err, QUADERNO_ERR_PAIRING, 200, NULL, "pairing: device failed PIN proof");
     return QUADERNO_OK;
@@ -384,6 +409,13 @@ static quaderno_err_t pair_step3_pin_and_ca(pairing_ctx_t *p, quaderno_transport
 
 static quaderno_err_t pair_step4_register_key(pairing_ctx_t *p, quaderno_transport_t *transport,
                                               const char *addr, quaderno_error_t *err) {
+    /* Fail closed before registering our public key if the device's X.509 cert is missing/corrupt */
+    if (p->es_cert_len <= 16
+        || q_cert_to_der(p->es_cert + 16, p->es_cert_len - 16, &p->cert_der, &p->cert_der_len) != 0) {
+        return q_err_set(err, QUADERNO_ERR_CERT, 200, NULL,
+                         "pairing: device returned missing or invalid X.509 certificate");
+    }
+
     qbuf_t tmp, body;
     qbuf_init(&tmp);
     qbuf_init(&body);
@@ -409,8 +441,10 @@ static quaderno_err_t pair_step4_register_key(pairing_ctx_t *p, quaderno_transpo
         qbuf_free(&tmp);
         return q_err_set(err, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
     }
-    q_crypto_hmac_sha256(pair_auth_key(p), 32, (const uint8_t *)tmp.data, tmp.len, m6hmac);
+    int m6_rc = q_crypto_hmac_sha256(pair_auth_key(p), 32, (const uint8_t *)tmp.data, tmp.len, m6hmac);
     qbuf_free(&tmp);
+    if (m6_rc != 0)
+        return q_err_set(err, QUADERNO_ERR_CRYPTO, 0, NULL, "pairing: m6 HMAC failed");
 
     char *b_n1 = q_base64_encode(p->n1, p->n1_len);
     char *b_wd = q_base64_encode(p->wrapped_id, p->wrapped_id_len);
@@ -425,16 +459,7 @@ static quaderno_err_t pair_step4_register_key(pairing_ctx_t *p, quaderno_transpo
 
     quaderno_err_t rc = reg_post_json(transport, addr, "/register", body.data, 204, NULL, err);
     qbuf_free(&body);
-    if (rc != QUADERNO_OK) return rc;
-
-    /* Convert returned device cert (PEM or DER) to canonical DER if valid */
-    if (p->es_cert_len > 16) {
-        if (q_cert_to_der(p->es_cert + 16, p->es_cert_len - 16, &p->cert_der, &p->cert_der_len) != 0) {
-            p->cert_der = NULL;
-            p->cert_der_len = 0;
-        }
-    }
-    return QUADERNO_OK;
+    return rc;
 }
 
 /**
@@ -476,7 +501,8 @@ quaderno_err_t quaderno_register(const char *addr, quaderno_pin_cb pin_cb, void 
 
     pairing_ctx_t p;
     memset(&p, 0, sizeof(p));
-    q_crypto_uuid4(p.client_id);
+    if (q_crypto_uuid4(p.client_id) != 0)
+        return q_err_set(err, QUADERNO_ERR_CRYPTO, 0, NULL, "UUID RNG failed");
     if (q_crypto_generate_keypair(&p.priv_pem, &p.pub_pem) != 0)
         return q_err_set(err, QUADERNO_ERR_CRYPTO, 0, NULL, "RSA key generation failed");
 
@@ -509,7 +535,19 @@ static quaderno_err_t resolve_pair_addr(const quaderno_options_t *opts, char *ad
                                         size_t addr_cap, const char **addr_out,
                                         quaderno_error_t *err) {
     if (opts->addr && opts->addr[0]) {
-        *addr_out = opts->addr;
+        const char *s = opts->addr;
+        size_t n = strlen(s);
+        if (n >= 2 && s[0] == '[' && s[n - 1] == ']') {
+            if (n - 2 >= addr_cap) {
+                return q_err_set(err, QUADERNO_ERR_BUFFER_TOO_SMALL, 0, NULL,
+                                 "explicit address too long");
+            }
+            memcpy(addr_buf, s + 1, n - 2);
+            addr_buf[n - 2] = '\0';
+            *addr_out = addr_buf;
+            return QUADERNO_OK;
+        }
+        *addr_out = s;
         return QUADERNO_OK;
     }
     char derr[200] = { 0 };
@@ -531,7 +569,7 @@ static void fetch_pair_serial(quaderno_transport_t *transport, const char *addr,
     serial_out[0] = '\0';
     qhttp_resp_t r;
     memset(&r, 0, sizeof(r));
-    if (qhttp_reg_call(transport, addr, 10000, "GET", "/register/information",
+    if (qhttp_reg_call(transport, addr, Q_PAIR_CLEANUP_TIMEOUT_MS, "GET", "/register/information",
                        NULL, &r, NULL) != QUADERNO_OK) {
         return;
     }
@@ -544,14 +582,19 @@ static void fetch_pair_serial(quaderno_transport_t *transport, const char *addr,
     qhttp_resp_free(&r);
 }
 
-static quaderno_err_t verify_paired_session(const char *addr, const char *dir,
+static quaderno_err_t verify_paired_session(const char *addr, const char *cid,
+                                            const char *priv_pem,
+                                            const uint8_t *cert_der, size_t cert_len,
                                             quaderno_transport_t *owned_transport,
                                             int timeout_ms, quaderno_error_t *err) {
     quaderno_options_t vopts;
     quaderno_options_init(&vopts);
     vopts.addr = addr;
     vopts.conn_mode = QUADERNO_CONN_DIRECT;
-    vopts.config_dir = dir;
+    vopts.client_id = cid;
+    vopts.private_key_pem = priv_pem;
+    vopts.pinned_cert_der = cert_der;
+    vopts.pinned_cert_len = cert_len;
     vopts.timeout_ms = timeout_ms > 0 ? timeout_ms : Q_USB_SWITCH_TIMEOUT_MS;
     vopts.transport = owned_transport; /* ownership transfers into quaderno_connect */
     quaderno_t *verify = quaderno_connect(&vopts, err);
@@ -622,14 +665,15 @@ quaderno_err_t quaderno_pair(const quaderno_options_t *raw_opts, quaderno_pin_cb
     size_t cert_len = 0;
     rc = quaderno_register(addr, pin_cb, pin_ud, transport,
                            &cid, &priv, &pub, &cert, &cert_len, err);
-    if (rc == QUADERNO_OK)
-        rc = q_creds_save(dir, cid, priv, pub, cert, cert_len, serial, err);
     if (rc == QUADERNO_OK) {
-        /* Transfer transport ownership to verify_paired_session() so even custom
-         * transports (proxies, loggers, mocks) undergo full HTTPS + cert-pin check. */
-        rc = verify_paired_session(addr, dir, transport, opts.timeout_ms, err);
+        /* Verify HTTPS :8443 auth + TLS cert pinning in memory BEFORE writing to disk so
+         * failed verification never clobbers existing working credentials. */
+        rc = verify_paired_session(addr, cid, priv, cert, cert_len,
+                                   transport, opts.timeout_ms, err);
         transport = NULL;
     }
+    if (rc == QUADERNO_OK)
+        rc = q_creds_save(dir, cid, priv, pub, cert, cert_len, serial, err);
     if (rc == QUADERNO_OK && quaderno_is_wifi_addr(addr))
         q_creds_save_wifi_addr(dir, addr);
 

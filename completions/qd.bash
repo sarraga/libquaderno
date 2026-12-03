@@ -71,7 +71,8 @@ _qd_device_paths() {
                 has_file=1
             fi
             if [[ $quote == "'" ]]; then
-                formatted="'${line}"
+                escaped=${line//\'/\'\\\'\'}
+                formatted="'${escaped}"
             elif [[ $quote == '"' ]]; then
                 escaped=${line//\\/\\\\}
                 escaped=${escaped//\"/\\\"}
@@ -192,10 +193,29 @@ _qd() {
     # Count positional arguments after the subcommand (excluding flags & their values)
     local pos=0
     local j=$((cmd_idx + 1))
+    local end_opts=0
     while (( j < COMP_CWORD )); do
         w=${COMP_WORDS[j]}
+        if (( end_opts )); then
+            (( pos += 1 ))
+            (( j += 1 ))
+            continue
+        fi
         case "$w" in
-            -o|--output|-d|--dest|-p|--page|-t|--target|-f|--folder|--sort|--mark|--revision|--format|--pin-file|--name|--password)
+            --)
+                end_opts=1
+                (( j += 1 ))
+                continue
+                ;;
+            -p)
+                if [[ $cmd == open ]]; then
+                    (( j += 2 ))
+                else
+                    (( j += 1 ))
+                fi
+                continue
+                ;;
+            -o|--output|-d|--dest|--page|-t|--target|-f|--folder|--sort|--mark|--revision|--format|--pin-file|--name|--password|--security)
                 (( j += 2 ))
                 continue
                 ;;
@@ -353,7 +373,7 @@ _qd() {
             if (( pos == 0 )); then
                 COMPREPLY=($(compgen -W "ls add-ca add-client clear" -- "$cur"))
             elif [[ $cur == -* ]]; then
-                COMPREPLY=($(compgen -W "--name --password --password-stdin --yes -h --help" -- "$cur"))
+                COMPREPLY=($(compgen -W "--password --password-stdin --yes -h --help" -- "$cur"))
             else
                 _qd_local_files "$cur" file
             fi

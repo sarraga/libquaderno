@@ -143,7 +143,7 @@ quaderno_err_t q_creds_save(const char *dir, const char *client_id,
     if (serial && serial[0]) {
         qbuf_t sb;
         qbuf_init(&sb);
-        if (qbuf_append_fmt(&sb, "%s\n", serial) == 0 && sb.data)
+        if (qbuf_append_fmt(&sb, "%s\n", serial) == 0 && qbuf_ok(&sb))
             rc |= q_write_file_secure(ser_p, sb.data, sb.len, 0);
         else
             rc = -1;
@@ -152,7 +152,7 @@ quaderno_err_t q_creds_save(const char *dir, const char *client_id,
     {
         qbuf_t ib;
         qbuf_init(&ib);
-        if (qbuf_append_fmt(&ib, "%s\n", client_id) == 0 && ib.data)
+        if (qbuf_append_fmt(&ib, "%s\n", client_id) == 0 && qbuf_ok(&ib))
             rc |= q_write_file_secure(id_p, ib.data, ib.len, 0);
         else
             rc = -1;
@@ -193,7 +193,7 @@ void q_creds_save_wifi_addr(const char *dir, const char *addr) {
     } else {
         qbuf_append_fmt(&b, "%s\n", addr);
     }
-    if (b.data) (void)q_write_file_secure(p, b.data, b.len, 0);
+    if (qbuf_ok(&b)) (void)q_write_file_secure(p, b.data, b.len, 0);
     qbuf_free(&b);
     free(p);
 }
@@ -204,4 +204,67 @@ void q_creds_clear_wifi_addr(const char *dir) {
     if (!p) return;
     remove(p);
     free(p);
+}
+
+void quaderno_creds_info_free(quaderno_creds_info_t *info) {
+    if (!info) return;
+    free(info->pinned_cert_der);
+    memset(info, 0, sizeof(*info));
+}
+
+quaderno_err_t quaderno_creds_inspect(const char *config_dir, quaderno_creds_info_t *out,
+                                      quaderno_error_t *err) {
+    q_err_clear(err);
+    if (!out)
+        return q_err_set(err, QUADERNO_ERR_INVALID_ARG, 0, NULL, "out must not be NULL");
+    memset(out, 0, sizeof(*out));
+
+    char *def_dir = NULL;
+    const char *dir = (config_dir && config_dir[0])
+                    ? config_dir
+                    : (def_dir = quaderno_default_config_dir());
+    if (!dir || !dir[0]) {
+        free(def_dir);
+        return QUADERNO_OK;
+    }
+
+    out->has_credentials = q_creds_exists(dir);
+
+    char *ser_p = join_path(dir, "serial.dat");
+    if (ser_p) {
+        char *ser = read_trimmed_text(ser_p);
+        if (ser) {
+            q_strlcpy(out->serial, ser, sizeof(out->serial));
+            free(ser);
+        }
+        free(ser_p);
+    }
+
+    (void)q_creds_load_wifi_addr(dir, out->wifi_addr, sizeof(out->wifi_addr));
+
+    char *cert_p = join_path(dir, "devicecert.bin");
+    if (!cert_p) {
+        free(def_dir);
+        quaderno_creds_info_free(out);
+        return q_err_set(err, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
+    }
+    uint8_t *craw = NULL;
+    size_t clen = 0;
+    if (q_read_file_all(cert_p, &craw, &clen) == 0) {
+        if (clen == 0
+            || q_cert_to_der(craw, clen, &out->pinned_cert_der, &out->pinned_cert_len) != 0) {
+            free(craw);
+            free(cert_p);
+            quaderno_creds_info_free(out);
+            quaderno_err_t rc = q_err_set(err, QUADERNO_ERR_CERT, 0, NULL,
+                                          "%s/devicecert.bin is not a valid X.509 certificate", dir);
+            free(def_dir);
+            return rc;
+        }
+        out->has_pinned_cert = 1;
+        free(craw);
+    }
+    free(cert_p);
+    free(def_dir);
+    return QUADERNO_OK;
 }

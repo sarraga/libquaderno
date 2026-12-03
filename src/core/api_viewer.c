@@ -9,8 +9,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int dup_opt_str(const char *src, char **dst) {
+    if (!src) { *dst = NULL; return 0; }
+    *dst = q_strdup(src);
+    return *dst ? 0 : -1;
+}
+
 quaderno_err_t quaderno_open(quaderno_t *dev, const char *doc_id, int page) {
-    if (!dev || !doc_id) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !doc_id) return q_session_invalid_arg(dev, "quaderno_open: invalid arguments");
     qbuf_t body;
     qbuf_init(&body);
     qbuf_append_str(&body, "{\"document_id\":");
@@ -31,7 +37,8 @@ quaderno_err_t quaderno_open(quaderno_t *dev, const char *doc_id, int page) {
 
 quaderno_err_t quaderno_open_confirm(quaderno_t *dev, const char *doc_id, int page,
                                      const quaderno_confirm_dialog_t *dialog) {
-    if (!dev || !doc_id || !dialog) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !doc_id || !dialog)
+        return q_session_invalid_arg(dev, "quaderno_open_confirm: invalid arguments");
     qbuf_t body;
     qbuf_init(&body);
     qbuf_append_str(&body, "{\"document_id\":");
@@ -77,7 +84,8 @@ quaderno_err_t quaderno_show_documents_view(quaderno_t *dev, const char *view_ty
 
 quaderno_err_t quaderno_show_folder_view(quaderno_t *dev, const char *folder_id,
                                          const char *view_type, const char *order_type) {
-    if (!dev || !folder_id) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !folder_id)
+        return q_session_invalid_arg(dev, "quaderno_show_folder_view: invalid arguments");
     qbuf_t body;
     qbuf_init(&body);
     qbuf_append_str(&body, "{\"folder_id\":");
@@ -105,8 +113,9 @@ static const char *normalize_orientation(const char *raw) {
 }
 
 quaderno_err_t quaderno_current_viewing(quaderno_t *dev, quaderno_viewing_t *out) {
-    if (!dev || !out) return QUADERNO_ERR_INVALID_ARG;
-    memset(out, 0, sizeof(*out));
+    if (out) memset(out, 0, sizeof(*out));
+    if (!dev || !out)
+        return q_session_invalid_arg(dev, "quaderno_current_viewing: invalid arguments");
     qjson_doc_t *doc = NULL;
     const qjson_val_t *j = NULL;
     quaderno_err_t rc = q_session_call_json(dev, "GET", "/viewer/status/current_viewing",
@@ -130,12 +139,16 @@ quaderno_err_t quaderno_current_viewing(quaderno_t *dev, quaderno_viewing_t *out
         const qjson_val_t *v;
         size_t i = 0;
         while ((v = qjson_arr_iter_next(&it)) != NULL && i < acount) {
-            out->views[i].entry_id = q_strdup(qjson_str(v, "entry_id"));
-            out->views[i].entry_path = q_strdup(qjson_str(v, "entry_path"));
-            out->views[i].ext_id = q_strdup(qjson_str(v, "ext_id"));
-            out->views[i].title = q_strdup(qjson_str(v, "title"));
-            out->views[i].display_mode = q_strdup(qjson_str(v, "display_mode"));
-            out->views[i].position = q_strdup(qjson_str(v, "position"));
+            if (dup_opt_str(qjson_str(v, "entry_id"), &out->views[i].entry_id) != 0
+                || dup_opt_str(qjson_str(v, "entry_path"), &out->views[i].entry_path) != 0
+                || dup_opt_str(qjson_str(v, "ext_id"), &out->views[i].ext_id) != 0
+                || dup_opt_str(qjson_str(v, "title"), &out->views[i].title) != 0
+                || dup_opt_str(qjson_str(v, "display_mode"), &out->views[i].display_mode) != 0
+                || dup_opt_str(qjson_str(v, "position"), &out->views[i].position) != 0) {
+                quaderno_viewing_free(out);
+                qjson_free(doc);
+                return q_session_set_error(dev, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
+            }
             int64_t n = 0;
             if (qjson_int64(v, "current_page", &n) == 0) out->views[i].current_page = (int)n;
             if (qjson_int64(v, "total_page", &n) == 0) out->views[i].total_pages = (int)n;
@@ -147,9 +160,10 @@ quaderno_err_t quaderno_current_viewing(quaderno_t *dev, quaderno_viewing_t *out
 }
 
 quaderno_err_t quaderno_preset_marks(quaderno_t *dev, char ***marks_out, size_t *count_out) {
-    if (!dev || !marks_out || !count_out) return QUADERNO_ERR_INVALID_ARG;
-    *marks_out = NULL;
-    *count_out = 0;
+    if (marks_out) *marks_out = NULL;
+    if (count_out) *count_out = 0;
+    if (!dev || !marks_out || !count_out)
+        return q_session_invalid_arg(dev, "quaderno_preset_marks: invalid arguments");
     qjson_doc_t *doc = NULL;
     const qjson_val_t *j = NULL;
     quaderno_err_t rc = q_session_call_json(dev, "GET", "/viewer/status/preset_marks",
@@ -186,18 +200,23 @@ quaderno_err_t quaderno_preset_marks(quaderno_t *dev, char ***marks_out, size_t 
     return QUADERNO_OK;
 }
 
-static void parse_template(const qjson_val_t *j, quaderno_template_t *out) {
+static int parse_template(const qjson_val_t *j, quaderno_template_t *out) {
     memset(out, 0, sizeof(*out));
-    out->id = q_strdup(qjson_str(j, "note_template_id"));
-    out->name = q_strdup(qjson_str(j, "template_name"));
-    out->created_date = q_strdup(qjson_str(j, "created_date"));
+    if (dup_opt_str(qjson_str(j, "note_template_id"), &out->id) != 0
+        || dup_opt_str(qjson_str(j, "template_name"), &out->name) != 0
+        || dup_opt_str(qjson_str(j, "created_date"), &out->created_date) != 0) {
+        quaderno_template_free(out);
+        return -1;
+    }
     const char *m = qjson_str(j, "is_modifiable");
     out->is_modifiable = (m && strcmp(m, "true") == 0) ? 1 : 0;
+    return 0;
 }
 
 quaderno_err_t quaderno_list_templates(quaderno_t *dev, quaderno_template_list_t *out) {
-    if (!dev || !out) return QUADERNO_ERR_INVALID_ARG;
-    memset(out, 0, sizeof(*out));
+    if (out) memset(out, 0, sizeof(*out));
+    if (!dev || !out)
+        return q_session_invalid_arg(dev, "quaderno_list_templates: invalid arguments");
     qjson_doc_t *doc = NULL;
     const qjson_val_t *j = NULL;
     quaderno_err_t rc = q_session_call_json(dev, "GET", "/viewer/configs/note_templates",
@@ -216,8 +235,13 @@ quaderno_err_t quaderno_list_templates(quaderno_t *dev, quaderno_template_list_t
         qjson_arr_iter_init(arr, &it);
         const qjson_val_t *elem;
         size_t i = 0;
-        while ((elem = qjson_arr_iter_next(&it)) != NULL && i < acount)
-            parse_template(elem, &out->items[i++]);
+        while ((elem = qjson_arr_iter_next(&it)) != NULL && i < acount) {
+            if (parse_template(elem, &out->items[i++]) != 0) {
+                quaderno_template_list_free(out);
+                qjson_free(doc);
+                return q_session_set_error(dev, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
+            }
+        }
     }
     qjson_free(doc);
     return QUADERNO_OK;
@@ -225,7 +249,9 @@ quaderno_err_t quaderno_list_templates(quaderno_t *dev, quaderno_template_list_t
 
 quaderno_err_t quaderno_get_template(quaderno_t *dev, const char *template_id,
                                      quaderno_template_t *out) {
-    if (!dev || !template_id || !out) return QUADERNO_ERR_INVALID_ARG;
+    if (out) memset(out, 0, sizeof(*out));
+    if (!dev || !template_id || !out)
+        return q_session_invalid_arg(dev, "quaderno_get_template: invalid arguments");
     qbuf_t url;
     qbuf_init(&url);
     qbuf_append_str(&url, "/viewer/configs/note_templates/");
@@ -239,7 +265,10 @@ quaderno_err_t quaderno_get_template(quaderno_t *dev, const char *template_id,
     quaderno_err_t rc = q_session_call_json(dev, "GET", url.data, NULL, &doc, &j);
     qbuf_free(&url);
     if (rc != QUADERNO_OK) return rc;
-    parse_template(j, out);
+    if (parse_template(j, out) != 0) {
+        qjson_free(doc);
+        return q_session_set_error(dev, QUADERNO_ERR_NOMEM, 0, NULL, "out of memory");
+    }
     qjson_free(doc);
     return QUADERNO_OK;
 }
@@ -247,7 +276,9 @@ quaderno_err_t quaderno_get_template(quaderno_t *dev, const char *template_id,
 quaderno_err_t quaderno_upload_template(quaderno_t *dev, const char *template_name,
                                         const char *local_pdf_path,
                                         char *template_id_out, size_t template_id_cap) {
-    if (!dev || !template_name || !local_pdf_path) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !template_name || !local_pdf_path
+        || (template_id_out && template_id_cap == 0))
+        return q_session_invalid_arg(dev, "quaderno_upload_template: invalid arguments");
     FILE *f = NULL;
     int64_t sz = 0;
     if (q_transfer_open_file(local_pdf_path, &f, &sz) != 0)
@@ -313,7 +344,8 @@ quaderno_err_t quaderno_upload_template(quaderno_t *dev, const char *template_na
 
 quaderno_err_t quaderno_rename_template(quaderno_t *dev, const char *template_id,
                                         const char *new_name) {
-    if (!dev || !template_id || !new_name) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !template_id || !new_name)
+        return q_session_invalid_arg(dev, "quaderno_rename_template: invalid arguments");
     qbuf_t url, body;
     qbuf_init(&url);
     qbuf_init(&body);
@@ -333,7 +365,8 @@ quaderno_err_t quaderno_rename_template(quaderno_t *dev, const char *template_id
 }
 
 quaderno_err_t quaderno_delete_template(quaderno_t *dev, const char *template_id) {
-    if (!dev || !template_id) return QUADERNO_ERR_INVALID_ARG;
+    if (!dev || !template_id)
+        return q_session_invalid_arg(dev, "quaderno_delete_template: invalid arguments");
     qbuf_t url;
     qbuf_init(&url);
     qbuf_append_str(&url, "/viewer/configs/note_templates/");

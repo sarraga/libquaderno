@@ -509,7 +509,68 @@ int main() {
         v = false;
         out = qcli::extract_subcommand_verbose("ls", {"--", "-v"}, v);
         assert(v == false);
-        assert((out == std::vector<std::string>{"-v"}));
+        assert((out == std::vector<std::string>{"--", "-v"}));
+    }
+
+    // 15. End-of-options `--` lets `qd put` upload dash-prefixed filenames cleanly
+    {
+        fs::path dash_pdf = tmp / "-leading-dash.pdf";
+        write_pdf(dash_pdf);
+        auto r = run_put(dev, {"-d", "Books/Sailing", "--", dash_pdf.string()});
+        assert(r.rc == qcli::EXIT_OK);
+        assert(state.find_by_path("Document/Books/Sailing/-leading-dash.pdf") != nullptr);
+    }
+
+#if !defined(_WIN32)
+    // 16. Recursive `put -r` skips symlinks (no symlink-loop hang or escape)
+    {
+        fs::path sym_dir = tmp / "SymTree";
+        fs::create_directories(sym_dir);
+        write_pdf(sym_dir / "real.pdf");
+        fs::create_directory_symlink(sym_dir, sym_dir / "loop");
+        fs::create_symlink(pdf_a, sym_dir / "linked.pdf");
+
+        auto r = run_put(dev, {"-r", "-d", "Books", sym_dir.string()});
+        assert(r.rc == qcli::EXIT_OK);
+        assert(state.find_by_path("Document/Books/SymTree/real.pdf") != nullptr);
+        assert(state.find_by_path("Document/Books/SymTree/linked.pdf") == nullptr);
+        assert(state.find_by_path("Document/Books/SymTree/loop") == nullptr);
+    }
+#endif
+
+    // 17. Strict positive integer parser rejects junk/zero/negative/overflow
+    {
+        assert(qcli::parse_positive_int("42", "test") == 42);
+        const char *bad_ints[] = {"", "0", "-1", "12abc", "999999999999999"};
+        for (const char *s : bad_ints) {
+            bool caught = false;
+            try {
+                (void)qcli::parse_positive_int(s, "test");
+            } catch (const qcli::UsageError &) {
+                caught = true;
+            }
+            assert(caught);
+        }
+    }
+
+    // 18. Sync state MiniJson parses RFC 8259 \uXXXX and UTF-16 surrogate pairs cleanly
+    {
+        fs::path sync_dir = tmp / "sync_u_test";
+        fs::create_directories(sync_dir);
+        {
+            std::ofstream ofs(sync_dir / ".quaderno-sync.json", std::ios::binary);
+            ofs << "{\n \"remote\": \"Document/Books\",\n \"entries\": {\n"
+                << "  \"id1\": {\"path\": \"\\u65e5\\u672c\\u8a9e/\\uD83D\\uDCC4.pdf\", \"rev\": \"r1\", \"size\": 5, \"mtime\": 1}\n"
+                << " }\n}\n";
+        }
+        std::ostringstream cap_out, cap_err;
+        auto *old_out = std::cout.rdbuf(cap_out.rdbuf());
+        auto *old_err = std::cerr.rdbuf(cap_err.rdbuf());
+        int src = qcli::cmd_sync(dev, {"-n", sync_dir.string(), "Books"});
+        std::cout.rdbuf(old_out);
+        std::cerr.rdbuf(old_err);
+        assert(src == qcli::EXIT_OK);
+        assert(cap_out.str().find("日本語/📄.pdf") != std::string::npos);
     }
 
     fs::remove_all(tmp, ec);

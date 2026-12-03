@@ -39,6 +39,10 @@ char *quaderno_default_config_dir(void) {
         qbuf_append_fmt(&b, "%s/.config/quaderno", home);
     }
 #endif
+    if (!qbuf_ok(&b)) {
+        qbuf_free(&b);
+        return NULL;
+    }
     return b.data;
 }
 
@@ -67,7 +71,7 @@ int q_mkdir_p(const char *path, int mode) {
     int rc = (mkdir(copy, (mode_t)mode) == 0 || errno == EEXIST) ? 0 : -1;
     if (rc == 0) {
         struct stat st;
-        if (stat(copy, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        if (lstat(copy, &st) != 0 || !S_ISDIR(st.st_mode)) {
             rc = -1;
         } else if ((mode & 0777) == 0700) {
             (void)chmod(copy, (mode_t)mode);
@@ -84,19 +88,50 @@ int q_write_file_secure(const char *path, const void *data, size_t len, int priv
     (void)private_mode;
     qbuf_t tmp;
     qbuf_init(&tmp);
-    qbuf_append_fmt(&tmp, "%s.tmp", path);
-    if (!tmp.data) return -1;
+    const char *sep1 = strrchr(path, '\\');
+    const char *sep2 = strrchr(path, '/');
+    const char *sep = (sep1 && (!sep2 || sep1 > sep2)) ? sep1 : sep2;
+    char dir_buf[MAX_PATH];
+    char unique_tmp[MAX_PATH];
+    int have_unique = 0;
+    if (!sep) {
+        if (GetTempFileNameA(".", "qd", 0, unique_tmp) != 0) have_unique = 1;
+    } else {
+        size_t dlen = (size_t)(sep - path);
+        if (dlen == 0) dlen = 1;
+        if (dlen < sizeof(dir_buf)) {
+            memcpy(dir_buf, path, dlen);
+            dir_buf[dlen] = '\0';
+            if (GetTempFileNameA(dir_buf, "qd", 0, unique_tmp) != 0) have_unique = 1;
+        }
+    }
+    if (have_unique) {
+        qbuf_append_str(&tmp, unique_tmp);
+    } else {
+        qbuf_append_fmt(&tmp, "%s.%lu.%llu.tmp", path,
+                        (unsigned long)GetCurrentProcessId(),
+                        (unsigned long long)GetTickCount64());
+    }
+    if (!qbuf_ok(&tmp)) {
+        qbuf_free(&tmp);
+        return -1;
+    }
     FILE *f = fopen(tmp.data, "wb");
-    if (!f) { qbuf_free(&tmp); return -1; }
+    if (!f) {
+        if (have_unique) remove(tmp.data);
+        qbuf_free(&tmp);
+        return -1;
+    }
     size_t w = len > 0 ? fwrite(data, 1, len, f) : 0;
-    int ferr = ferror(f);
+    int ferr = ferror(f) || (fflush(f) != 0);
     fclose(f);
     if (w != len || ferr) {
         remove(tmp.data);
         qbuf_free(&tmp);
         return -1;
     }
-    int ok = MoveFileExA(tmp.data, path, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+    int ok = MoveFileExA(tmp.data, path,
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : -1;
     if (ok != 0) remove(tmp.data);
     qbuf_free(&tmp);
     return ok;
@@ -113,10 +148,19 @@ int q_write_file_secure(const char *path, const void *data, size_t len, int priv
     } else {
         qbuf_append_fmt(&tmpl, ".%s.XXXXXX", path);
     }
-    if (!tmpl.data) return -1;
+    if (!qbuf_ok(&tmpl)) {
+        qbuf_free(&tmpl);
+        return -1;
+    }
 
     int fd = mkstemp(tmpl.data);
     if (fd < 0) { qbuf_free(&tmpl); return -1; }
+#  if defined(FD_CLOEXEC)
+    {
+        int fl = fcntl(fd, F_GETFD, 0);
+        if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    }
+#  endif
     mode_t mode = private_mode ? 0600 : 0644;
     if (fchmod(fd, mode) != 0) {
         close(fd);
@@ -137,6 +181,12 @@ int q_write_file_secure(const char *path, const void *data, size_t len, int priv
             return -1;
         }
         written += (size_t)n;
+    }
+    if (fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP && errno != EROFS) {
+        close(fd);
+        unlink(tmpl.data);
+        qbuf_free(&tmpl);
+        return -1;
     }
     if (close(fd) != 0 || rename(tmpl.data, path) != 0) {
         unlink(tmpl.data);
@@ -187,10 +237,12 @@ void q_sleep_ms(int ms) {
 #if defined(_WIN32)
     Sleep((DWORD)ms);
 #else
-    struct timespec ts;
+    struct timespec ts, rem;
     ts.tv_sec = ms / 1000;
     ts.tv_nsec = (ms % 1000) * 1000000L;
-    nanosleep(&ts, NULL);
+    while (nanosleep(&ts, &rem) < 0 && errno == EINTR) {
+        ts = rem;
+    }
 #endif
 }
 

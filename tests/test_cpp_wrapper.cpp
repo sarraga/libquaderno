@@ -295,6 +295,18 @@ int main() {
     }
     assert(caught_wifi_off);
 
+    // Stale last_error defense: after a 404, invalid-arg call must throw InvalidArgError (not NotFoundError)
+    bool caught_invalid_after_404 = false;
+    try {
+        (void)dev.resolve("missing.pdf", false);
+    } catch (const quaderno::NotFoundError &) {}
+    try {
+        (void)dev.request_json("GET", "no-leading-slash");
+    } catch (const quaderno::InvalidArgError &e) {
+        caught_invalid_after_404 = (e.code == QUADERNO_ERR_INVALID_ARG);
+    }
+    assert(caught_invalid_after_404);
+
     // Free utility helpers
     assert(quaderno::norm_remote_path("") == "Document");
     assert(quaderno::norm_remote_path("/Books/Sailing/") == "Document/Books/Sailing");
@@ -304,11 +316,17 @@ int main() {
     assert(quaderno::decode_ssid("SG9tZVdpRmk=") == "HomeWiFi");
     assert(quaderno::safe_local_name("Notes.pdf"));
     assert(!quaderno::safe_local_name("../evil.pdf"));
-    std::string with_nul("A\0B\x1b[31mC", 9);
+    std::string with_nul("A\0B\x1b[31mC\xe2\x80\xae" "日本語", 21);
     std::string sanitized = quaderno::sanitize_terminal(with_nul);
     assert(sanitized.find('\0') == std::string::npos);
     assert(sanitized.find('\x1b') == std::string::npos);
     assert(sanitized.find("\\x00") != std::string::npos);
+    assert(sanitized.find("\\u202e") != std::string::npos);
+    assert(sanitized.find("日本語") != std::string::npos);
+
+    // inspect_credentials on non-existent directory reports unpaired cleanly
+    auto ci = quaderno::inspect_credentials("/tmp/libquaderno_nonexistent_dir_v21_test");
+    assert(!ci.has_credentials && !ci.has_pinned_cert && ci.serial.empty() && ci.pinned_cert_der.empty());
 
     // Move semantics & moved-from safety check
     quaderno::Device moved = std::move(dev);
@@ -321,7 +339,7 @@ int main() {
     bool caught_moved_from = false;
     try {
         dev.ping();
-    } catch (const quaderno::Error &e) {
+    } catch (const quaderno::InvalidArgError &e) {
         caught_moved_from = (e.code == QUADERNO_ERR_INVALID_ARG);
     }
     assert(caught_moved_from);

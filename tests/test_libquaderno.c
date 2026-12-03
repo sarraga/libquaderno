@@ -694,7 +694,8 @@ static void api_mock_handler(const mock_req_t *req, void *ud, int *status,
         *status = 204;
     } else if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/documents/d1/copy") == 0) {
         qbuf_append_str(resp, "{\"document_id\":\"d-copy\"}");
-    } else if (strcmp(req->method, "DELETE") == 0 && strcmp(req->path, "/documents/d1") == 0) {
+    } else if (strcmp(req->method, "DELETE") == 0
+               && (strcmp(req->path, "/documents/d1") == 0 || strcmp(req->path, "/documents/d-new") == 0)) {
         *status = 204;
     } else if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/folders") == 0) {
         qbuf_append_str(resp, "{\"folder_id\":\"f-new\"}");
@@ -1926,6 +1927,271 @@ static void test_v2_contracts(const uint8_t *cert_der, size_t cert_len) {
     printf("  [PASS] v2.0 contracts (auth invariant, safe retry, pair LSP, custom discovery, struct_size)\n");
 }
 
+/* ==========================================================================
+ * Test 7: v2.1.0 security, reliability & encapsulation hardening
+ * ========================================================================== */
+
+static void bad_cert_pair_handler(const mock_req_t *req, void *ud, int *status,
+                                  char *extra_hdrs, size_t extra_cap, qbuf_t *resp) {
+    /* Force pair_server_handler to return invalid X.509 bytes in /register/ca */
+    pair_server_handler(req, (mock_pair_server_t *)ud, status, extra_hdrs, extra_cap, resp);
+}
+
+static void fail_verify_pair_handler(const mock_req_t *req, void *ud, int *status,
+                                     char *extra_hdrs, size_t extra_cap, qbuf_t *resp) {
+    full_pair_mock_t *fp = (full_pair_mock_t *)ud;
+    if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/register/information") == 0) {
+        qbuf_append_str(resp, "{\"serial_number\":\"850000302014492\"}");
+        return;
+    }
+    if (strcmp(req->method, "GET") == 0 && strncmp(req->path, "/auth/nonce/", 12) == 0) {
+        qbuf_append_str(resp, "{\"nonce\":\"fail-verify-nonce\"}");
+        return;
+    }
+    if (strcmp(req->method, "PUT") == 0 && strcmp(req->path, "/auth") == 0) {
+        *status = 401;
+        qbuf_append_str(resp, "{\"error_code\":\"40100\",\"message\":\"unauthorized\"}");
+        return;
+    }
+    pair_server_handler(req, &fp->pair_srv, status, extra_hdrs, extra_cap, resp);
+}
+
+static void test_v21_hardening(const uint8_t *cert_der, size_t cert_len) {
+    /* 1. HTTP framing hardening (duplicate Content-Length, bad status line, bad chunk CRLF, header cap) */
+    {
+        qbuf_t many_hdrs;
+        qbuf_init(&many_hdrs);
+        qbuf_append_str(&many_hdrs, "HTTP/1.1 200 OK\r\n");
+        for (int i = 0; i < 270; ++i)
+            qbuf_append_fmt(&many_hdrs, "X-H-%d: v\r\n", i);
+        qbuf_append_str(&many_hdrs, "Content-Length: 2\r\n\r\n{}");
+
+        const char *bad_resps[] = {
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\nhi",
+            "HTTP/2.0 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 999 Weird\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nAXX0\r\n\r\n",
+            many_hdrs.data
+        };
+        for (size_t i = 0; i < sizeof(bad_resps) / sizeof(bad_resps[0]); ++i) {
+            raw_http_mock_t *rm = raw_mock_new(bad_resps[i], NULL);
+            quaderno_options_t opts;
+            quaderno_options_init(&opts);
+            opts.addr = "127.0.0.1";
+            opts.conn_mode = QUADERNO_CONN_DIRECT;
+            opts.transport = &rm->vtable;
+            quaderno_error_t err;
+            quaderno_t *dev = quaderno_new(&opts, &err);
+            assert(dev != NULL);
+            quaderno_device_info_t dinfo;
+            assert(quaderno_device_info(dev, &dinfo) == QUADERNO_ERR_PROTOCOL);
+            quaderno_free(dev);
+        }
+        qbuf_free(&many_hdrs);
+    }
+
+    /* 2. qjson_int64 range/overflow safety */
+    {
+        qjson_doc_t *d = qjson_parse("{\"huge\":1e300,\"neghuge\":-1e300,\"ok\":42.0}", 41);
+        assert(d != NULL);
+        const qjson_val_t *r = qjson_root(d);
+        int64_t v = 0;
+        assert(qjson_int64(r, "huge", &v) != 0);
+        assert(qjson_int64(r, "neghuge", &v) != 0);
+        assert(qjson_int64(r, "ok", &v) == 0 && v == 42);
+        qjson_free(d);
+    }
+
+    /* 3. Safe local names (C0/DEL) & BiDi/8-bit C1 terminal sanitization */
+    {
+        assert(quaderno_safe_local_name("bad\x01name.pdf") == 0);
+        assert(quaderno_safe_local_name("bad\x7fname.pdf") == 0);
+        assert(quaderno_safe_local_name("bad\nname.pdf") == 0);
+
+        const char *bidi = "doc\xe2\x80\xae" "fdp.exe\xe2\x81\xa6\xd8\x9c\xe2\x80\xa8\x9b" "日本語.pdf";
+        char out[256];
+        assert(quaderno_sanitize_terminal(bidi, out, sizeof(out)) == QUADERNO_OK);
+        assert(strstr(out, "\\u202e") != NULL);
+        assert(strstr(out, "\\u2066") != NULL);
+        assert(strstr(out, "\\u061c") != NULL);
+        assert(strstr(out, "\\u2028") != NULL);
+        assert(strstr(out, "\\x9b") != NULL);
+        assert(strstr(out, "日本語.pdf") != NULL);
+    }
+
+    /* 4. Fail-closed pairing when device returns malformed X.509 cert */
+    {
+        const uint8_t garbage_cert[12] = { 0x30, 'n', 'o', 't', '-', 'a', '-', 'c', 'e', 'r', 't', '!' };
+        mock_pair_server_t srv;
+        pair_server_init(&srv, "12345678", 0, garbage_cert, sizeof(garbage_cert));
+        mock_transport_t *mt = mock_transport_new(bad_cert_pair_handler, &srv, cert_der, cert_len);
+        char *cid = NULL, *priv = NULL;
+        quaderno_error_t err;
+        quaderno_err_t rc = quaderno_register("127.0.0.1", test_pin_cb, (void *)"12345678",
+                                              &mt->vtable, &cid, &priv, NULL, NULL, NULL, &err);
+        assert(rc == QUADERNO_ERR_CERT);
+        assert(cid == NULL && priv == NULL);
+        mock_destroy(mt);
+        free(srv.wrapped_es_cert);
+    }
+
+    /* 5. Verify-before-save in quaderno_pair() never clobbers existing creds on verify failure,
+     *    plus quaderno_creds_inspect() & quaderno_creds_info_free() */
+    {
+        char tmpl[512];
+        char *dir = test_mkdtemp(tmpl, sizeof(tmpl), "libquaderno_v21_creds");
+        assert(dir != NULL);
+
+        /* Empty dir -> unpaired */
+        quaderno_creds_info_t ci;
+        quaderno_error_t err;
+        assert(quaderno_creds_inspect(dir, &ci, &err) == QUADERNO_OK);
+        assert(ci.has_credentials == 0 && ci.has_pinned_cert == 0
+               && ci.serial[0] == '\0' && ci.wifi_addr[0] == '\0' && ci.pinned_cert_der == NULL);
+        quaderno_creds_info_free(&ci);
+
+        /* Save initial working credentials */
+        char *orig_priv = NULL, *orig_pub = NULL;
+        assert(q_crypto_generate_keypair(&orig_priv, &orig_pub) == 0);
+        assert(q_creds_save(dir, "existing-cid", orig_priv, orig_pub,
+                            cert_der, cert_len, "999888777", &err) == QUADERNO_OK);
+        q_creds_save_wifi_addr(dir, "192.168.1.99");
+
+        /* Inspect populated dir */
+        assert(quaderno_creds_inspect(dir, &ci, &err) == QUADERNO_OK);
+        assert(ci.has_credentials == 1 && ci.has_pinned_cert == 1);
+        assert(strcmp(ci.serial, "999888777") == 0);
+        assert(strcmp(ci.wifi_addr, "192.168.1.99") == 0);
+        assert(ci.pinned_cert_der != NULL && ci.pinned_cert_len == cert_len
+               && memcmp(ci.pinned_cert_der, cert_der, cert_len) == 0);
+        quaderno_creds_info_free(&ci);
+        assert(ci.serial[0] == '\0' && ci.pinned_cert_der == NULL);
+
+        /* Force re-pair where :8443 verification returns 401 -> must NOT overwrite existing-cid */
+        full_pair_mock_t fp;
+        memset(&fp, 0, sizeof(fp));
+        pair_server_init(&fp.pair_srv, "22223333", 0, cert_der, cert_len);
+        mock_transport_t *mt = mock_transport_new(fail_verify_pair_handler, &fp, cert_der, cert_len);
+        quaderno_options_t popts;
+        quaderno_options_init(&popts);
+        popts.addr = "127.0.0.1";
+        popts.conn_mode = QUADERNO_CONN_DIRECT;
+        popts.config_dir = dir;
+        popts.transport = &mt->vtable;
+        assert(quaderno_pair(&popts, test_pin_cb, (void *)"22223333", 1, &err) == QUADERNO_ERR_AUTH);
+
+        /* Verify original credentials on disk were untouched */
+        q_creds_t still;
+        assert(q_creds_load(dir, &still, &err) == QUADERNO_OK);
+        assert(strcmp(still.client_id, "existing-cid") == 0);
+        assert(strcmp(still.serial, "999888777") == 0);
+        q_creds_free(&still);
+
+        free(fp.pair_srv.wrapped_es_cert);
+        free(orig_priv);
+        free(orig_pub);
+        const char *files[] = { "deviceid.dat", "privatekey.dat", "publickey.dat",
+                                "devicecert.bin", "serial.dat", "wifi_addr.dat" };
+        char p[600];
+        for (size_t i = 0; i < 6; ++i) {
+            snprintf(p, sizeof(p), "%s/%s", dir, files[i]);
+            remove(p);
+        }
+        test_rmdir(dir);
+    }
+
+    /* 6. Pinned mDNS factory & discover_ex enum/arg validation */
+    {
+        assert(quaderno_discovery_mdns_new_pinned(NULL, 10) == NULL);
+        quaderno_discovery_t *md = quaderno_discovery_mdns_new_pinned(cert_der, cert_len);
+        assert(md != NULL);
+        md->destroy(md->ctx);
+
+        quaderno_discover_opts_t dopts;
+        quaderno_discover_opts_init(&dopts);
+        dopts.mode = (quaderno_conn_mode_t)99;
+        char addr[64];
+        assert(quaderno_discover_ex(&dopts, addr, sizeof(addr), NULL, 0) == QUADERNO_ERR_INVALID_ARG);
+
+        quaderno_discover_opts_init(&dopts);
+        dopts.pinned_cert_der = NULL;
+        dopts.pinned_cert_len = 4;
+        assert(quaderno_discover_ex(&dopts, addr, sizeof(addr), NULL, 0) == QUADERNO_ERR_INVALID_ARG);
+    }
+
+    /* 7. Session last_error updated on INVALID_ARG, uninitialized out-struct safe free,
+     *    HTTP space/non-slash rejection, invalid download range & short upload EOF */
+    {
+        char *priv = NULL, *pub = NULL;
+        assert(q_crypto_generate_keypair(&priv, &pub) == 0);
+        free(pub);
+        api_mock_state_t st;
+        memset(&st, 0, sizeof(st));
+        mock_transport_t *mt = mock_transport_new(api_mock_handler, &st, cert_der, cert_len);
+        quaderno_options_t opts;
+        quaderno_options_init(&opts);
+        opts.addr = "127.0.0.1";
+        opts.conn_mode = QUADERNO_CONN_DIRECT;
+        opts.client_id = "cid-v21";
+        opts.private_key_pem = priv;
+        opts.pinned_cert_der = cert_der;
+        opts.pinned_cert_len = cert_len;
+        opts.transport = &mt->vtable;
+        quaderno_error_t err;
+        quaderno_t *dev = quaderno_connect(&opts, &err);
+        assert(dev != NULL);
+
+        /* Trigger a 404 first so last_error is NOT_FOUND */
+        assert(quaderno_request_json(dev, "GET", "/err/404", NULL, NULL) == QUADERNO_ERR_NOT_FOUND);
+        assert(quaderno_last_error(dev)->code == QUADERNO_ERR_NOT_FOUND);
+
+        /* Garbage-filled out-struct + invalid arg -> must zero out-struct AND update last_error! */
+        quaderno_entry_t e;
+        memset(&e, 0xAA, sizeof(e));
+        assert(quaderno_get_document(dev, NULL, 1, &e) == QUADERNO_ERR_INVALID_ARG);
+        assert(quaderno_last_error(dev)->code == QUADERNO_ERR_INVALID_ARG);
+        quaderno_entry_free(&e); /* Must not crash on garbage pointers! */
+
+        /* HTTP method/path injection checks */
+        assert(quaderno_request_json(dev, "GET", "no-leading-slash", NULL, NULL) == QUADERNO_ERR_INVALID_ARG);
+        assert(quaderno_request_json(dev, "GET", "/ping extra", NULL, NULL) == QUADERNO_ERR_INVALID_ARG);
+        assert(quaderno_request_json(dev, "G ET", "/ping", NULL, NULL) == QUADERNO_ERR_INVALID_ARG);
+
+        /* Invalid byte ranges rejected upfront */
+        qbuf_t dl; qbuf_init(&dl);
+        assert(quaderno_download(dev, "d1", 10, 5, collect_buf_cb, &dl, NULL) == QUADERNO_ERR_INVALID_ARG);
+        assert(quaderno_download(dev, "d1", -1, 5, collect_buf_cb, &dl, NULL) == QUADERNO_ERR_INVALID_ARG);
+        qbuf_free(&dl);
+
+        /* Premature EOF from upload stream fails immediately with QUADERNO_ERR_IO */
+        assert(quaderno_upload_stream(dev, "root", "short.pdf", "ext-up", 10,
+                                      dummy_read_cb, NULL, NULL, 0) == QUADERNO_ERR_IO);
+
+        quaderno_free(dev);
+        free(priv);
+    }
+
+#if !defined(_WIN32)
+    /* 8. q_mkdir_p() rejects symlinks pointing to directories */
+    {
+        char tmpl[] = "/tmp/libquaderno_sym_XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        assert(dir != NULL);
+        char target[256], linkp[256];
+        snprintf(target, sizeof(target), "%s/real", dir);
+        snprintf(linkp, sizeof(linkp), "%s/link", dir);
+        assert(mkdir(target, 0700) == 0);
+        assert(symlink(target, linkp) == 0);
+        assert(q_mkdir_p(linkp, 0700) != 0);
+        unlink(linkp);
+        rmdir(target);
+        rmdir(dir);
+    }
+#endif
+
+    printf("  [PASS] v2.1 hardening (HTTP framing, BiDi, fail-closed cert, verify-before-save, creds_inspect, last_error)\n");
+}
+
 int main(void) {
     printf("Running libquaderno C11 test suite...\n");
     uint8_t *cert_der = NULL;
@@ -1938,6 +2204,7 @@ int main(void) {
     test_hardening(cert_der, cert_len);
     test_audit_regressions(cert_der, cert_len);
     test_v2_contracts(cert_der, cert_len);
+    test_v21_hardening(cert_der, cert_len);
 
     free(cert_der);
     printf("test_libquaderno: ALL PASSED\n");

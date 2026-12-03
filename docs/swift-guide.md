@@ -139,18 +139,17 @@ do {
 
 ## 4. Discovery with Certificate Pinning
 
-When polling over Wi-Fi mDNS, load `devicecert.bin` (when paired) and pass `pinnedCertDer` so discovery verifies the tablet's TLS 1.2 leaf certificate on port `8443` before accepting an address:
+When polling over Wi-Fi mDNS, inspect stored credentials with `QuadernoSession.inspectCredentials(configDir:)` and pass `pinnedCertDer` so discovery verifies the tablet's TLS 1.2 leaf certificate on port `8443` before accepting an address:
 
 ```swift
-let certURL = credentialsDir.appendingPathComponent("devicecert.bin")
-let pinnedCert = try? Data(contentsOf: certURL)
+let creds = try? QuadernoSession.inspectCredentials(configDir: credentialsDir.path)
 
 let addr = try QuadernoSession.discoverAddress(
     mode: .mdns,
-    serialHint: nil,
+    serialHint: creds?.serial,
     timeoutMs: 3_000,
-    cachedWifiAddr: nil,
-    pinnedCertDer: pinnedCert
+    cachedWifiAddr: creds?.cachedWifiAddr,
+    pinnedCertDer: creds?.pinnedCertDer
 )
 ```
 
@@ -180,9 +179,24 @@ try await Task.detached {
 
 ## 6. Direct `CQuaderno` Interop & ARC Safety Rules
 
-If you call `CQuaderno` C functions directly instead of using `QuadernoSession`, follow these four Swift/C interop rules:
+If you call `CQuaderno` C functions directly instead of using `QuadernoSession`, follow these five Swift/C interop rules:
 
-1. **Extend object lifetime across C callbacks (`withExtendedLifetime`)**:
+1. **Initialize versioned options structs with `*_init()`**:
+   In v2.0.0+, `quaderno_options_t`, `quaderno_discover_opts_t`, `quaderno_search_opts_t`, and `quaderno_wifi_config_t` carry a `struct_size` ABI field (accepting `sizeof(*opts)` or `0` for defaults, and rejecting invalid sizes with `QUADERNO_ERR_INVALID_ARG`). Always initialize them via their `*_init()` helper before mutating fields:
+   ```swift
+   var opts = quaderno_options_t()
+   quaderno_options_init(&opts)
+   opts.conn_mode = QUADERNO_CONN_AUTO
+
+   var dopts = quaderno_discover_opts_t()
+   quaderno_discover_opts_init(&dopts)
+   var addrBuf = [CChar](repeating: 0, count: 256)
+   var errBuf = [CChar](repeating: 0, count: 256)
+   // Note: quaderno_discover_ex returns quaderno_err_t (QUADERNO_OK on success)
+   let rc = quaderno_discover_ex(&dopts, &addrBuf, addrBuf.count, &errBuf, errBuf.count)
+   ```
+
+2. **Extend object lifetime across C callbacks (`withExtendedLifetime`)**:
    When passing a Swift reference-type box via `Unmanaged.passUnretained(box).toOpaque()` into a C callback (`quaderno_download`, `quaderno_upload_stream`, `quaderno_pair`), **always** wrap the C call in `withExtendedLifetime(box) { ... }`. Without it, Release-mode ARC can deallocate `box` before the C function invokes the callback.
 
    ```swift
@@ -192,14 +206,14 @@ If you call `CQuaderno` C functions directly instead of using `QuadernoSession`,
    }
    ```
 
-2. **Always pair C out-structs with `defer { quaderno_*_free(...) }`**:
+3. **Always pair C out-structs with `defer { quaderno_*_free(...) }`**:
    ```swift
    var entry = quaderno_entry_t()
    defer { quaderno_entry_free(&entry) }
    let rc = path.withCString { quaderno_resolve(handle, $0, 1, &entry) }
    ```
 
-3. **Reading `UnsafeMutablePointer<CChar>?` struct fields**:
+4. **Reading `UnsafeMutablePointer<CChar>?` struct fields**:
    C `char *` fields import into Swift as `UnsafeMutablePointer<CChar>?`, so convert via a helper taking `UnsafePointer<CChar>?`:
    ```swift
    func copyCString(_ ptr: UnsafePointer<CChar>?) -> String {
@@ -207,10 +221,11 @@ If you call `CQuaderno` C functions directly instead of using `QuadernoSession`,
    }
    ```
 
-4. **Reading fixed-size C `char[N]` tuple arrays**:
+5. **Reading fixed-size C `char[N]` tuple arrays safely (bounded)**:
    ```swift
-   let msg = withUnsafeBytes(of: err.message) {
-       String(cString: $0.bindMemory(to: CChar.self).baseAddress!)
+   let msg = withUnsafeBytes(of: err.message) { raw in
+       let len = raw.firstIndex(of: 0) ?? raw.count
+       return String(decoding: raw[..<len], as: UTF8.self)
    }
    ```
 
@@ -228,6 +243,7 @@ Defined in [QuadernoDrive `Shared/QuadernoClient.swift`](https://github.com/sarr
 - `QuadernoEntry`: `id`, `name`, `path`, `type`, `parentId`, `extId`, `title`, `author`, `documentType`, `revision`, `fileHash`, `createdDate`, `modifiedDate`, `readingDate`, `fileSize`, `totalPages`, `currentPage`, plus `isFolder`, `isDocument`, `createdAt`, `modifiedAt`
 - `QuadernoBattery`: `level: Int`, `status: String`, `plugged: String`
 - `QuadernoStorage`: `capacity: Int64`, `available: Int64`
+- `QuadernoCredsInfo`: `hasCredentials: Bool`, `hasPinnedCert: Bool`, `serial: String?`, `cachedWifiAddr: String?`, `pinnedCertDer: Data?`
 
 ### `QuadernoSession` Actor Methods
 
@@ -239,7 +255,7 @@ Defined in [QuadernoDrive `Shared/QuadernoClient.swift`](https://github.com/sarr
 | `resolve(path:v2:)` | `quaderno_resolve()` |
 | `getDocument(id:v2:)` / `getFolder(id:v2:)` | `quaderno_get_document()` / `quaderno_get_folder()` |
 | `listFolder(id:v2:)` | `quaderno_list_folder()` |
-| `download(docId:to:onProgress:)` | `quaderno_download()` |
+| `download(docId:to:onProgress:)` | `quaderno_download()` *(atomic temp-file + replace)* |
 | `uploadFile(parentId:fileName:localURL:)` | `quaderno_upload_file()` |
 | `replaceFile(docId:localURL:targetRevision:)` | `quaderno_replace_file()` |
 | `updateDocument(id:fileName:parentId:)` | `quaderno_update_document()` |
@@ -249,5 +265,6 @@ Defined in [QuadernoDrive `Shared/QuadernoClient.swift`](https://github.com/sarr
 | `deleteFolder(id:force:)` | `quaderno_delete_folder()` |
 | `open(docId:page:)` | `quaderno_open()` |
 | `battery()` / `storage()` | `quaderno_battery()` / `quaderno_storage()` |
+| `static inspectCredentials(configDir:)` | `quaderno_creds_inspect()` |
 | `static discoverAddress(mode:serialHint:timeoutMs:cachedWifiAddr:pinnedCertDer:)` | `quaderno_discover_ex()` |
 | `static pair(addr:mode:configDir:force:pinProvider:)` | `quaderno_pair()` |

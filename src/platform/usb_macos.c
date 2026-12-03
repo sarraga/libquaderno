@@ -59,7 +59,7 @@ static size_t list_mac_usb(q_usb_dev_t out[], size_t cap) {
 
     size_t count = 0;
     io_registry_entry_t entry;
-    while ((entry = IOIteratorNext(iter)) != 0 && count < cap) {
+    while (count < cap && (entry = IOIteratorNext(iter)) != 0) {
         int vid = 0, pid = 0;
         if (cf_prop_int_here(entry, CFSTR("idVendor"), &vid) == 0
             && (unsigned)vid == QUADERNO_USB_VID

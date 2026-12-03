@@ -192,6 +192,10 @@ static void set_sock_nonblock(msock_t fd) {
     u_long nb = 1;
     ioctlsocket(fd, FIONBIO, &nb);
 #else
+#  if defined(FD_CLOEXEC)
+    int fdfl = fcntl(fd, F_GETFD, 0);
+    if (fdfl >= 0) (void)fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+#  endif
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 #endif
@@ -318,9 +322,13 @@ static q_mdns_host_t *find_host(q_mdns_state_t *st, const char *host_key) {
     return NULL;
 }
 
-static void ingest_ptr_record(const uint8_t *pkt, size_t len, size_t rdata, q_mdns_state_t *st) {
+static void ingest_ptr_record(const uint8_t *pkt, size_t len, size_t rdata, size_t rdlen,
+                              q_mdns_state_t *st) {
+    if (rdlen == 0) return;
     char target[260], tkey[260];
-    if (q_mdns_read_name(pkt, len, rdata, target, sizeof(target), NULL) != 0) return;
+    size_t name_end = 0;
+    if (q_mdns_read_name(pkt, len, rdata, target, sizeof(target), &name_end) != 0) return;
+    if (name_end > rdata + rdlen) return;
     q_mdns_norm_dns(target, tkey, sizeof(tkey));
     for (size_t k = 0; k < st->n_instances; ++k) {
         if (strcmp(st->instances[k].key, tkey) == 0) return;
@@ -333,11 +341,14 @@ static void ingest_ptr_record(const uint8_t *pkt, size_t len, size_t rdata, q_md
     }
 }
 
-static void ingest_srv_record(const uint8_t *pkt, size_t len, size_t rdata,
+static void ingest_srv_record(const uint8_t *pkt, size_t len, size_t rdata, size_t rdlen,
                               const char *rname, q_mdns_state_t *st) {
+    if (rdlen <= 6) return;
     uint16_t port = (uint16_t)((pkt[rdata + 4] << 8) | pkt[rdata + 5]);
     char target[260], hkey[260];
-    if (q_mdns_read_name(pkt, len, rdata + 6, target, sizeof(target), NULL) != 0) return;
+    size_t name_end = 0;
+    if (q_mdns_read_name(pkt, len, rdata + 6, target, sizeof(target), &name_end) != 0) return;
+    if (name_end > rdata + rdlen) return;
     q_mdns_norm_dns(target, hkey, sizeof(hkey));
     q_mdns_srv_t *se = find_srv(st, rname);
     if (!se && st->n_srvs < MDNS_MAX_PROBES * 2) se = &st->srvs[st->n_srvs++];
@@ -407,9 +418,9 @@ static void ingest_mdns_packet(const uint8_t *pkt, size_t len, const char *wante
         q_mdns_norm_dns(rname_raw, rname, sizeof(rname));
 
         if (rtype == DNS_TYPE_PTR && strcmp(rname, wanted_svc_key) == 0)
-            ingest_ptr_record(pkt, len, rdata, st);
-        else if (rtype == DNS_TYPE_SRV && rdlen >= 6)
-            ingest_srv_record(pkt, len, rdata, rname, st);
+            ingest_ptr_record(pkt, len, rdata, rdlen, st);
+        else if (rtype == DNS_TYPE_SRV && rdlen > 6)
+            ingest_srv_record(pkt, len, rdata, rdlen, rname, st);
         else if ((rtype == DNS_TYPE_A && rdlen == 4) || (rtype == DNS_TYPE_AAAA && rdlen == 16))
             ingest_addr_record(pkt, rdata, rtype, rname, st);
     }
@@ -533,7 +544,7 @@ void q_mdns_browse_udp(q_mdns_state_t *st, int64_t deadline_ms, const char *seri
         while (1) {
             int64_t now = q_now_ms();
             if (now >= deadline_ms) break;
-            if (first_found_ms > 0 && now - first_found_ms >= 500) break;
+            if (first_found_ms > 0 && now - first_found_ms >= MDNS_UDP_SETTLE_MS) break;
 
             if (st->n_found == 0 && now >= next_resend) {
                 send_pending_queries(socks, n_socks, st);
@@ -541,7 +552,7 @@ void q_mdns_browse_udp(q_mdns_state_t *st, int64_t deadline_ms, const char *seri
             }
 
             int64_t step = deadline_ms - now;
-            if (step > 200) step = 200;
+            if (step > MDNS_POLL_SLICE_MS) step = MDNS_POLL_SLICE_MS;
             if (poll_and_drain_mdns(socks, n_socks, buf, 9000, (int)step,
                                     deadline_ms, wanted_key, st) != 0)
                 break;

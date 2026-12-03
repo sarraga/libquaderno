@@ -22,7 +22,7 @@ namespace qcli {
 
 /* --- Standalone discovery & pairing ------------------------------------------ */
 
-static std::string read_trimmed_file(const fs::path &p) {
+static std::string read_pin_file_trimmed(const fs::path &p) {
     std::ifstream ifs(p);
     if (!ifs) return "";
     std::string s;
@@ -36,30 +36,23 @@ int cmd_addr(const GlobalOpts &g, const CmdArgs &args) {
     std::string addr_s, cfg_s;
     quaderno_options_t opts = make_session_opts(g, addr_s, cfg_s);
     if (opts.addr) {
-        std::cout << opts.addr << "\n";
+        std::cout << tty_safe(opts.addr) << "\n";
         return EXIT_OK;
     }
 
-    std::string dir = cfg_s.empty() ? quaderno::default_config_dir() : cfg_s;
-    std::string serial_hint, cached_wifi;
-    std::vector<uint8_t> pinned_cert;
-    if (!dir.empty()) {
-        fs::path d(dir);
-        serial_hint = read_trimmed_file(d / "serial.dat");
-        cached_wifi = read_trimmed_file(d / "wifi_addr.dat");
-        std::error_code ec;
-        if (fs::is_regular_file(d / "devicecert.bin", ec)) {
-            pinned_cert = read_file_bytes(d / "devicecert.bin");
-        }
-    }
+    quaderno::CredsInfo ci;
+    try {
+        ci = quaderno::inspect_credentials(cfg_s);
+    } catch (const quaderno::Error &) {}
 
     vlog(std::string("discovering address (mode: ") + conn_mode_name(opts.conn_mode)
-         + (serial_hint.empty() ? "" : ", serial: " + serial_hint)
-         + (cached_wifi.empty() ? "" : ", cached wifi: " + cached_wifi)
-         + ", cert pin: " + (pinned_cert.empty() ? "no" : "yes") + ")...");
-    std::string found = quaderno::discover(opts.conn_mode, serial_hint, 0, cached_wifi, pinned_cert);
+         + (ci.serial.empty() ? "" : ", serial: " + ci.serial)
+         + (ci.cached_wifi_addr.empty() ? "" : ", cached wifi: " + ci.cached_wifi_addr)
+         + ", cert pin: " + (ci.has_pinned_cert ? "yes" : "no") + ")...");
+    std::string found = quaderno::discover(opts.conn_mode, ci.serial, 0,
+                                           ci.cached_wifi_addr, ci.pinned_cert_der);
     vlog("discovered device at " + found);
-    std::cout << found << "\n";
+    std::cout << tty_safe(found) << "\n";
     return EXIT_OK;
 }
 
@@ -69,10 +62,11 @@ static std::optional<std::string> wait_pin_file(const fs::path &pin_file) {
     while (std::chrono::steady_clock::now() < deadline) {
         if (fs::exists(pin_file)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
-            std::string pin = read_trimmed_file(pin_file);
+            std::string pin = read_pin_file_trimmed(pin_file);
             std::error_code ec;
             fs::remove(pin_file, ec);
             if (!pin.empty()) return pin;
+            wipe_string(pin);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
     }
@@ -84,8 +78,12 @@ int cmd_pair(const GlobalOpts &g, const CmdArgs &args) {
     std::string pin_file;
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--force") force = true;
-        else if (args[i] == "--pin-file" && i + 1 < args.size()) pin_file = args[++i];
-        else throw UsageError("pair: unknown option " + args[i]);
+        else if (args[i] == "--pin-file") {
+            if (i + 1 >= args.size()) throw UsageError("pair: --pin-file requires a path");
+            pin_file = args[++i];
+        } else {
+            throw UsageError("pair: unknown option " + args[i]);
+        }
     }
 
     std::string addr_s, cfg_s;
@@ -103,7 +101,10 @@ int cmd_pair(const GlobalOpts &g, const CmdArgs &args) {
         if (!pin_file.empty()) return wait_pin_file(fs::path(pin_file));
         std::cout << "Enter the 8-digit PIN shown on the QUADERNO: " << std::flush;
         std::string line;
-        if (!std::getline(std::cin, line) || line.empty()) return std::nullopt;
+        if (!std::getline(std::cin, line) || line.empty()) {
+            wipe_string(line);
+            return std::nullopt;
+        }
         return line;
     };
 
@@ -120,6 +121,13 @@ static std::string expand_tilde(const std::string &path) {
         if (const char *home = std::getenv("HOME")) return std::string(home) + path.substr(1);
     }
     return path;
+}
+
+static bool safe_completion_name(const std::string &name) {
+    for (unsigned char c : name) {
+        if (c < 0x20 || c == 0x7F) return false;
+    }
+    return !name.empty();
 }
 
 int cmd_complete(const CmdArgs &args) {
@@ -147,18 +155,17 @@ int cmd_complete(const CmdArgs &args) {
     }
 
     try {
-        std::string dir = config_dir.empty() ? quaderno::default_config_dir() : config_dir;
+        quaderno::CredsInfo ci = quaderno::inspect_credentials(config_dir);
         std::string target = addr;
         if (target.empty() && transport_flag != "wifi") {
             /* Fast USB probe only; never block on cold mDNS browse during Tab completion */
             try {
-                std::string serial_hint = dir.empty() ? "" : read_trimmed_file(fs::path(dir) / "serial.dat");
-                target = quaderno::discover(QUADERNO_CONN_USB, serial_hint, 1500);
+                target = quaderno::discover(QUADERNO_CONN_USB, ci.serial, 1500);
             } catch (const quaderno::Error &) {}
         }
-        if (target.empty() && transport_flag != "usb" && !dir.empty()) {
-            std::string cached = read_trimmed_file(fs::path(dir) / "wifi_addr.dat");
-            if (!cached.empty() && quaderno::is_wifi_addr(cached)) target = cached;
+        if (target.empty() && transport_flag != "usb"
+            && !ci.cached_wifi_addr.empty() && quaderno::is_wifi_addr(ci.cached_wifi_addr)) {
+            target = ci.cached_wifi_addr;
         }
         if (target.empty()) return EXIT_OK;
 
@@ -191,6 +198,7 @@ int cmd_complete(const CmdArgs &args) {
 
         for (const auto &e : items) {
             if (dirs_only && !e.is_folder()) continue;
+            if (!safe_completion_name(e.name)) continue;
             std::cout << typed_dir << sep << e.name << (e.is_folder() ? "/" : "") << "\n";
         }
     } catch (const std::exception &) {
@@ -251,15 +259,16 @@ int cmd_info(quaderno::Device &dev, const CmdArgs &args) {
     }
 
     int64_t used = st.capacity >= st.available ? (st.capacity - st.available) : 0;
-    std::cout << "address        " << dev.addr() << "\n"
-              << "api version    " << api_ver << "\n"
-              << "firmware       " << fw.version
-              << (fw.model_name.empty() ? "" : " (" + fw.model_name + ")") << "\n"
+    std::cout << "address        " << tty_safe(dev.addr()) << "\n"
+              << "api version    " << tty_safe(api_ver) << "\n"
+              << "firmware       " << tty_safe(fw.version)
+              << (fw.model_name.empty() ? "" : " (" + tty_safe(fw.model_name) + ")") << "\n"
               << "owner          " << tty_safe(owner) << "\n"
-              << "mac address    " << mac << "\n"
+              << "mac address    " << tty_safe(mac) << "\n"
               << "storage        " << human_bytes(used) << " used / "
               << human_bytes(st.capacity) << " (" << human_bytes(st.available) << " free)\n"
-              << "battery        " << bat.level << "% (" << bat.status << ", " << bat.plugged << ")\n";
+              << "battery        " << bat.level << "% (" << tty_safe(bat.status) << ", "
+              << tty_safe(bat.plugged) << ")\n";
     if (!wifi.state.empty()) {
         std::cout << tty_safe("wifi           " + wifi.state
                               + (wifi.ssid.empty() ? "" : " (" + wifi.ssid + ")")) << "\n";
@@ -271,13 +280,17 @@ int cmd_info(quaderno::Device &dev, const CmdArgs &args) {
 
 int cmd_open(quaderno::Device &dev, const CmdArgs &args) {
     bool use_regex = false;
+    bool end_opts = false;
     int page = 0;
     std::string target;
     for (size_t i = 0; i < args.size(); ++i) {
         const auto &a = args[i];
-        if (a == "-E" || a == "--regex") use_regex = true;
-        else if ((a == "-p" || a == "--page") && i + 1 < args.size()) page = std::stoi(args[++i]);
-        else if (!a.empty() && a[0] == '-') throw UsageError("open: unknown option " + a);
+        if (!end_opts && a == "--") { end_opts = true; continue; }
+        if (!end_opts && (a == "-E" || a == "--regex")) use_regex = true;
+        else if (!end_opts && (a == "-p" || a == "--page")) {
+            if (i + 1 >= args.size()) throw UsageError("open: " + a + " requires a page number");
+            page = parse_positive_int(args[++i], "open: " + a);
+        } else if (!end_opts && !a.empty() && a[0] == '-') throw UsageError("open: unknown option " + a);
         else if (target.empty()) target = a;
         else throw UsageError("open: unexpected extra argument " + a);
     }
@@ -326,12 +339,20 @@ int cmd_marks(quaderno::Device &dev, const CmdArgs &args) {
 
 int cmd_screenshot(quaderno::Device &dev, const CmdArgs &args) {
     std::string fmt, output;
+    bool end_opts = false;
     for (size_t i = 0; i < args.size(); ++i) {
         const auto &a = args[i];
-        if (a == "--format" && i + 1 < args.size()) fmt = args[++i];
-        else if (!a.empty() && a[0] == '-') throw UsageError("screenshot: unknown option " + a);
-        else if (output.empty()) output = a;
-        else throw UsageError("screenshot: unexpected extra argument " + a);
+        if (!end_opts && a == "--") { end_opts = true; continue; }
+        if (!end_opts && a == "--format") {
+            if (i + 1 >= args.size()) throw UsageError("screenshot: --format requires png or jpeg");
+            fmt = args[++i];
+        } else if (!end_opts && !a.empty() && a[0] == '-') {
+            throw UsageError("screenshot: unknown option " + a);
+        } else if (output.empty()) {
+            output = a;
+        } else {
+            throw UsageError("screenshot: unexpected extra argument " + a);
+        }
     }
     if (fmt.empty() && !output.empty()) {
         std::string ext = fs::path(output).extension().string();
@@ -344,43 +365,51 @@ int cmd_screenshot(quaderno::Device &dev, const CmdArgs &args) {
     (void)stream_to_file_atomic(dev, fs::path(output), [&](quaderno_write_cb cb, void *ud) {
         return quaderno_screenshot(dev.raw(), fmt.c_str(), cb, ud, nullptr);
     });
-    std::cout << "saved " << output << "\n";
+    std::cout << "saved " << tty_safe(output) << "\n";
     return EXIT_OK;
 }
 
 int cmd_pastlog(quaderno::Device &dev, const CmdArgs &args) {
-    if (args.size() > 1) throw UsageError("pastlog: usage: pastlog [OUTPUT]");
-    std::string output = args.empty() ? "quaderno-pastlog.bin" : args[0];
+    std::vector<std::string> pos;
+    bool end_opts = false;
+    for (const auto &a : args) {
+        if (!end_opts && a == "--") { end_opts = true; continue; }
+        if (!end_opts && !a.empty() && a[0] == '-') throw UsageError("pastlog: unknown option " + a);
+        pos.push_back(a);
+    }
+    if (pos.size() > 1) throw UsageError("pastlog: usage: pastlog [OUTPUT]");
+    std::string output = pos.empty() ? "quaderno-pastlog.bin" : pos[0];
     int64_t n = stream_to_file_atomic(dev, fs::path(output), [&](quaderno_write_cb cb, void *ud) {
         return quaderno_download_pastlog(dev.raw(), cb, ud, nullptr);
     });
-    std::cout << "saved " << output << " (" << human_bytes(n) << ")\n";
+    std::cout << "saved " << tty_safe(output) << " (" << human_bytes(n) << ")\n";
     return EXIT_OK;
 }
 
 /* --- config & time ----------------------------------------------------------- */
 
 int cmd_config(quaderno::Device &dev, const CmdArgs &args) {
-    bool all = false;
+    bool all = false, end_opts = false;
     std::vector<std::string> pos;
     for (const auto &a : args) {
-        if (a == "--all") all = true;
-        else if (!a.empty() && a[0] == '-') throw UsageError("config: unknown option " + a);
+        if (!end_opts && a == "--") { end_opts = true; continue; }
+        if (!end_opts && a == "--all") all = true;
+        else if (!end_opts && !a.empty() && a[0] == '-') throw UsageError("config: unknown option " + a);
         else pos.push_back(a);
     }
     if (all || pos.empty()) {
-        std::cout << dev.get_configs_json(3) << "\n";
+        std::cout << tty_safe(dev.get_configs_json(3)) << "\n";
         return EXIT_OK;
     }
     if (pos.size() == 1) {
-        if (pos[0] == "pen_buttons_function") std::cout << dev.pen_buttons_json() << "\n";
-        else if (pos[0] == "wifi_accesspoints") std::cout << dev.wifi_list_json() << "\n";
+        if (pos[0] == "pen_buttons_function") std::cout << tty_safe(dev.pen_buttons_json()) << "\n";
+        else if (pos[0] == "wifi_accesspoints") std::cout << tty_safe(dev.wifi_list_json()) << "\n";
         else std::cout << tty_safe(dev.get_config(pos[0])) << "\n";
         return EXIT_OK;
     }
     if (pos.size() == 2) {
         dev.set_config(pos[0], pos[1]);
-        std::cout << pos[0] << " = " << tty_safe(dev.get_config(pos[0])) << "\n";
+        std::cout << tty_safe(pos[0] + " = " + dev.get_config(pos[0])) << "\n";
         return EXIT_OK;
     }
     throw UsageError("config: usage: config [--all] [KEY [VALUE]]");
@@ -400,7 +429,7 @@ int cmd_time(quaderno::Device &dev, const CmdArgs &args) {
     dev.set_time(iso);
     std::cout << "device clock set to " << iso << "\n";
     try {
-        std::cout << "device timezone: " << dev.get_config("timezone") << "\n";
+        std::cout << "device timezone: " << tty_safe(dev.get_config("timezone")) << "\n";
     } catch (const quaderno::Error &) {}
     return EXIT_OK;
 }
@@ -417,22 +446,31 @@ int cmd_templates(quaderno::Device &dev, const CmdArgs &args) {
         }
     } else if (act == "add") {
         std::string file, name;
+        bool end_opts = false;
         for (size_t i = 1; i < args.size(); ++i) {
-            if (args[i] == "--name" && i + 1 < args.size()) name = args[++i];
-            else if (file.empty()) file = args[i];
-            else throw UsageError("templates add: unexpected argument " + args[i]);
+            if (!end_opts && args[i] == "--") { end_opts = true; continue; }
+            if (!end_opts && args[i] == "--name") {
+                if (i + 1 >= args.size()) throw UsageError("templates add: --name requires a value");
+                name = args[++i];
+            } else if (!end_opts && !args[i].empty() && args[i][0] == '-') {
+                throw UsageError("templates add: unknown option " + args[i]);
+            } else if (file.empty()) {
+                file = args[i];
+            } else {
+                throw UsageError("templates add: unexpected argument " + args[i]);
+            }
         }
         if (file.empty()) throw UsageError("templates add: LOCAL PDF required");
         if (name.empty()) name = fs::path(file).stem().string();
-        std::cout << dev.upload_template(name, file) << "\n";
+        std::cout << tty_safe(dev.upload_template(name, file)) << "\n";
     } else if (act == "rename") {
         if (args.size() != 3) throw UsageError("templates rename: ID NEW_NAME");
         dev.rename_template(args[1], args[2]);
-        std::cout << "renamed " << args[1] << " -> " << args[2] << "\n";
+        std::cout << tty_safe("renamed " + args[1] + " -> " + args[2]) << "\n";
     } else if (act == "rm") {
         if (args.size() != 2) throw UsageError("templates rm: ID required");
         dev.delete_template(args[1]);
-        std::cout << "deleted " << args[1] << "\n";
+        std::cout << tty_safe("deleted " + args[1]) << "\n";
     } else {
         throw UsageError("templates: unknown subcommand " + act);
     }
@@ -459,25 +497,38 @@ int cmd_wifi(quaderno::Device &dev, const CmdArgs &args) {
                                   + "\t" + ap.rssi_level + "\t" + ap.state) << "\n";
         }
     } else if (act == "ls") {
-        std::cout << dev.wifi_list_json() << "\n";
+        std::cout << tty_safe(dev.wifi_list_json()) << "\n";
     } else if (act == "add") {
         std::string ssid, sec = "psk";
         std::optional<std::string> pw;
-        bool pw_stdin = false;
+        auto pw_guard = quaderno::detail::make_scope_guard([&]() noexcept {
+            if (pw) wipe_string(*pw);
+        });
+        bool pw_stdin = false, end_opts = false;
         for (size_t i = 1; i < args.size(); ++i) {
-            if (args[i] == "--security" && i + 1 < args.size()) sec = args[++i];
-            else if (args[i] == "--password" && i + 1 < args.size()) pw = args[++i];
-            else if (args[i] == "--password-stdin") pw_stdin = true;
-            else if (ssid.empty()) ssid = args[i];
-            else throw UsageError("wifi add: unexpected argument " + args[i]);
+            if (!end_opts && args[i] == "--") { end_opts = true; continue; }
+            if (!end_opts && args[i] == "--security") {
+                if (i + 1 >= args.size()) throw UsageError("wifi add: --security requires a value");
+                sec = args[++i];
+            } else if (!end_opts && args[i] == "--password") {
+                if (i + 1 >= args.size()) throw UsageError("wifi add: --password requires a value");
+                pw = args[++i];
+            } else if (!end_opts && args[i] == "--password-stdin") {
+                pw_stdin = true;
+            } else if (!end_opts && !args[i].empty() && args[i][0] == '-') {
+                throw UsageError("wifi add: unknown option " + args[i]);
+            } else if (ssid.empty()) {
+                ssid = args[i];
+            } else {
+                throw UsageError("wifi add: unexpected argument " + args[i]);
+            }
         }
         if (ssid.empty()) throw UsageError("wifi add: SSID required");
         std::string secret = read_secret(pw, pw_stdin, "Wi-Fi password for " + ssid + ": ",
                                          sec == "psk" || sec == "eap");
-        struct SecretGuard {
-            std::string &s;
-            ~SecretGuard() { wipe_string(s); }
-        } guard{secret};
+        auto secret_guard = quaderno::detail::make_scope_guard([&]() noexcept {
+            wipe_string(secret);
+        });
         quaderno_wifi_config_t cfg{};
         quaderno_wifi_config_init(&cfg);
         cfg.ssid = ssid.c_str();
@@ -536,13 +587,13 @@ int cmd_firmware(quaderno::Device &dev, const CmdArgs &args) {
 int cmd_pen_buttons(quaderno::Device &dev, const CmdArgs &args) {
     if (args.empty()) throw UsageError("pen-buttons: expected ls|set");
     if (args[0] == "ls") {
-        std::cout << dev.pen_buttons_json() << "\n";
+        std::cout << tty_safe(dev.pen_buttons_json()) << "\n";
     } else if (args[0] == "set") {
         if (args.size() != 3) throw UsageError("pen-buttons set: BUTTON FUNCTION");
         std::string payload = "[{\"button_id\":" + json_escape(args[1])
                             + ",\"function\":" + json_escape(args[2]) + "}]";
         dev.set_pen_buttons_json(payload);
-        std::cout << args[1] << " = " << args[2] << "\n";
+        std::cout << tty_safe(args[1] + " = " + args[2]) << "\n";
     } else {
         throw UsageError("pen-buttons: unknown subcommand " + args[0]);
     }
@@ -553,33 +604,45 @@ int cmd_certs(quaderno::Device &dev, const CmdArgs &args) {
     if (args.empty()) throw UsageError("certs: expected ls|add-ca|add-client|clear");
     const std::string &act = args[0];
     if (act == "ls") {
-        std::cout << "{\"ca\": " << dev.certs_json(false)
-                  << ", \"client\": " << dev.certs_json(true) << "}\n";
+        std::cout << tty_safe("{\"ca\": " + dev.certs_json(false)
+                              + ", \"client\": " + dev.certs_json(true) + "}") << "\n";
     } else if (act == "add-ca") {
         if (args.size() != 3) throw UsageError("certs add-ca: NAME FILE");
         auto data = read_file_bytes(fs::path(args[2]));
         dev.install_ca_cert(args[1], fs::path(args[2]).filename().string(), data);
-        std::cout << "installed CA cert " << args[1] << "\n";
+        std::cout << tty_safe("installed CA cert " + args[1]) << "\n";
     } else if (act == "add-client") {
         std::string name, file;
         std::optional<std::string> pw;
-        bool pw_stdin = false;
+        auto pw_guard = quaderno::detail::make_scope_guard([&]() noexcept {
+            if (pw) wipe_string(*pw);
+        });
+        bool pw_stdin = false, end_opts = false;
         for (size_t i = 1; i < args.size(); ++i) {
-            if (args[i] == "--password" && i + 1 < args.size()) pw = args[++i];
-            else if (args[i] == "--password-stdin") pw_stdin = true;
-            else if (name.empty()) name = args[i];
-            else if (file.empty()) file = args[i];
-            else throw UsageError("certs add-client: unexpected argument " + args[i]);
+            if (!end_opts && args[i] == "--") { end_opts = true; continue; }
+            if (!end_opts && args[i] == "--password") {
+                if (i + 1 >= args.size()) throw UsageError("certs add-client: --password requires a value");
+                pw = args[++i];
+            } else if (!end_opts && args[i] == "--password-stdin") {
+                pw_stdin = true;
+            } else if (!end_opts && !args[i].empty() && args[i][0] == '-') {
+                throw UsageError("certs add-client: unknown option " + args[i]);
+            } else if (name.empty()) {
+                name = args[i];
+            } else if (file.empty()) {
+                file = args[i];
+            } else {
+                throw UsageError("certs add-client: unexpected argument " + args[i]);
+            }
         }
         if (name.empty() || file.empty()) throw UsageError("certs add-client: NAME FILE");
         std::string secret = read_secret(pw, pw_stdin, "PKCS#12 password for " + name + ": ", true);
-        struct SecretGuard {
-            std::string &s;
-            ~SecretGuard() { wipe_string(s); }
-        } guard{secret};
+        auto secret_guard = quaderno::detail::make_scope_guard([&]() noexcept {
+            wipe_string(secret);
+        });
         auto data = read_file_bytes(fs::path(file));
         dev.install_client_cert(name, fs::path(file).filename().string(), data, secret);
-        std::cout << "installed client cert " << name << "\n";
+        std::cout << tty_safe("installed client cert " + name) << "\n";
     } else if (act == "clear") {
         bool yes = (args.size() == 2 && (args[1] == "-y" || args[1] == "--yes"));
         if (!yes) throw quaderno::Error(QUADERNO_ERR_INVALID_ARG, "clearing all certificates requires --yes");
